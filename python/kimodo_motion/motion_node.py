@@ -432,8 +432,13 @@ def base_pose(node, frame):
     return constraints.Pose(*_frame_pose(shown_motion(node), frame))
 
 
-def constraints_json(node, d, keyframes=False):
+def constraints_json(node, d, keyframes=False, kept=False):
     stored = read_poses(node)
+    spans = [] if kept else timeline.kept_frames(d)
+    cons = d["constraints"]
+    if spans:
+        cons = [dict(c, frames=[f for f in c["frames"] if not any(a <= f < b for a, b in spans)]) for c in cons]
+        cons = [c for c in cons if c["frames"]]
 
     def pose(frame):
         s = stored.get(frame)
@@ -446,7 +451,7 @@ def constraints_json(node, d, keyframes=False):
             b.local_rots, np.array([s.root_position[0], b.root_position[1], s.root_position[2]]), None, s.heading
         )
 
-    cjson = constraints.to_kimodo_json(d["constraints"], pose)
+    cjson = constraints.to_kimodo_json(cons, pose)
     return rootpath.apply(cjson) if node.evalParm("smooth_root_path") and not keyframes else cjson
 
 
@@ -879,7 +884,8 @@ def paste_pose(node, ctype, frame, keep_root=False):
     what = {"fullbody": "Pose only" if keep_root else "Pose and root", "root2d": "Root"}.get(
         ctype, f"{TYPE_LABELS[ctype]} pose"
     )
-    set_status(node, f"{what} of frame {_copied['number']} pasted at frame {frame_number(node, frame)}.")
+    text = f"{what} of frame {_copied['number']} pasted at frame {frame_number(node, frame)}."
+    set_status(node, " ".join(t for t in (text, limit_note(node)) if t))
     return entry["id"]
 
 
@@ -924,12 +930,13 @@ def _result_of(text):
     return json.loads(text) if text else {"key": "", "samples": []}
 
 
-def store_result(node, samples, key, applied, sent, poses):
+def store_result(node, samples, key, applied, sent, poses, clips=None):
     result = {
         "key": key,
         "applied": applied,
         "sent": sent,
         "poses": {str(f): p for f, p in sorted(poses.items())},
+        "clips": clips or {},
         "samples": [pack_sample(*s) for s in samples],
     }
     with hou.undos.disabler():
@@ -988,6 +995,47 @@ def shown_result(node):
     """'<request key>:<sample>' of the shown sample, '' while there is none"""
     result = _result(node)
     return f"{result['key']}:{_sample_index(node)}" if result["samples"] else ""
+
+
+def clip_spans(node):
+    """{prompt id: (first, end)} of each clip's motion in the shown result"""
+    result = _result(node)
+    if not result["samples"]:
+        return {}
+    if result.get("clips"):
+        return {pid: tuple(span) for pid, span in result["clips"].items()}
+    d, motion = read_doc(node), shown_motion(node)
+    if doc.total_frames(d) != motion.num_frames:
+        return {}
+    return {p["id"]: (p["start_frame"], p["end_frame"]) for p in d["prompts"]}
+
+
+def can_keep(node, prompt):
+    """was this clip generated at the length it has now"""
+    span = clip_spans(node).get(prompt["id"])
+    return span is not None and span[1] - span[0] == prompt["end_frame"] - prompt["start_frame"]
+
+
+def keepable(node):
+    return {p["id"] for p in read_doc(node)["prompts"] if can_keep(node, p)}
+
+
+# kimodo's docs: works best under 20 constrained frames per type in a clip
+LIMIT = 20
+
+
+def limit_note(node, d=None):
+    """status sentence when a clip has 20 or more constrained frames of one type, else ''"""
+    d = read_doc(node) if d is None else d
+    prompts = [p for p in d["prompts"] if not p.get(slots.KEPT)]
+    found = slots.over_limit(prompts, d["constraints"], LIMIT)
+    if not found:
+        return ""
+    index = {p["id"]: i for i, p in enumerate(d["prompts"], 1)}
+    parts = [f"clip {index[p['id']]} has {n} {TYPE_LABELS[ctype]} frames" for p, ctype, n in found[:2]]
+    more = f", and {len(found) - 2} more" if len(found) > 2 else ""
+    text = " and ".join(parts) + more
+    return f"{text[0].upper()}{text[1:]}: Kimodo works best with fewer than {LIMIT} of one type in a clip."
 
 
 def finish_with(node, samples, text="Done."):
@@ -1107,7 +1155,7 @@ def export_folder(node, folder):
         settings[name] = bool(settings[name])
     meta = examples.make_meta([(p["text"], p["end_frame"] - p["start_frame"]) for p in d["prompts"]], settings)
     os.makedirs(folder, exist_ok=True)
-    for file, data in (("meta.json", meta), ("constraints.json", constraints_json(node, d, keyframes=True))):
+    for file, data in (("meta.json", meta), ("constraints.json", constraints_json(node, d, keyframes=True, kept=True))):
         with open(os.path.join(folder, file), "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
     set_status(
@@ -1175,6 +1223,26 @@ def timeline_buttons(node):
         export_dialog(node)
 
 
+class _Job:
+    """one generation: a run of clips that aren't kept, with lead and trail frames shared with what's fixed"""
+
+    def __init__(self, request, start, end, lead, trail, offset):
+        self.request, self.start, self.end, self.lead, self.trail = request, start, end, lead, trail
+        self.offset = np.asarray(offset, dtype=np.float64)
+        self.key = client.cache_key(request)
+        self.samples = None
+
+    def whole(self, sample):
+        """a sample where it belongs in the world, shared frames still on"""
+        rots, roots = self.samples[sample]
+        return rots, np.asarray(roots, dtype=np.float64) + self.offset
+
+    def own(self, sample):
+        """a sample without the frames it shares"""
+        rots, roots = self.whole(sample)
+        return rots[self.lead : self.lead + self.end - self.start], roots[self.lead : self.lead + self.end - self.start]
+
+
 class _GenerateJob:
     """one press of generate, step() moves it on without blocking"""
 
@@ -1184,15 +1252,97 @@ class _GenerateJob:
         self.doc = doc_from_parms(node)
         doc.validate(self.doc)
         cjson = constraints_json(node, self.doc)
-        self.request = client.make_request(self.doc, cjson)
+        prompts, spans, self.old = self.doc["prompts"], clip_spans(node), shown_motion(node)
+        self.kept = {}
+        for i, p in enumerate(prompts, 1):
+            if p.get(slots.KEPT):
+                if not can_keep(node, p):
+                    raise hou.Error(
+                        f"Clip {i} is set not to be generated, but has no motion of its length to keep. "
+                        "Right-click it and turn Don't Generate off."
+                    )
+                self.kept[p["id"]] = spans[p["id"]]
+        self.jobs = [self._job(run, cjson) for run in slots.runs(prompts)]
+        self.index = 0
+        self.request = self.jobs[0].request if self.jobs else None
         self.applied = constraints_key(cjson)
         self.sent = constraints_json(node, self.doc, keyframes=True) if node.evalParm("smooth_root_path") else cjson
         frames = constraint_frames(self.doc)
         self.poses = {f: p for f, p in raw_poses(node).items() if f in frames}
-        self.key = client.cache_key(self.request)
+        plain = len(self.jobs) == 1 and not self.kept and not self.jobs[0].lead and not self.jobs[0].trail
+        self.key = (
+            self.jobs[0].key
+            if plain
+            else hashlib.sha256(
+                json.dumps(
+                    [[job.key for job in self.jobs], sorted(self.kept.items()), [p["id"] for p in prompts]]
+                ).encode()
+            ).hexdigest()[:16]
+        )
+        self.note = limit_note(node, self.doc)
         self.folder = None
         self.job_id, self.started, self.canceled, self.proc = None, time.monotonic(), False, None
         self.warning = ""
+
+    def _neighbor(self, prompt, side, last):
+        """[(local rots, hips)] a run shares with what's fixed next to it"""
+        if prompt is not None:
+            first, end = self.kept[prompt["id"]]
+            rots, roots = self.old.local_rots[first:end], self.old.positions[first:end, 0]
+        else:
+            motion = slot_motion(self.node, side)
+            if motion is None:
+                return []
+            rots, roots = motion
+        count = slots.join_frames(len(rots))
+        if not count:
+            return []
+        return list(zip(rots[-count:], roots[-count:])) if last else list(zip(rots[:count], roots[:count]))
+
+    def _job(self, run, cjson):
+        """the job of a run of clips, frames counted from its first"""
+        prompts = self.doc["prompts"]
+        i, j = prompts.index(run[0]), prompts.index(run[-1])
+        start, end = run[0]["start_frame"], run[-1]["end_frame"]
+        lead = self._neighbor(prompts[i - 1] if i else None, "before", True)
+        trail = self._neighbor(prompts[j + 1] if j + 1 < len(prompts) else None, "after", False)
+        cons = constraints.pose_entry(lead) if lead else []
+        cons += constraints.window(cjson, start, end, len(lead) - start)
+        cons += constraints.pose_entry(trail, len(lead) + end - start) if trail else []
+        offset = np.array([lead[0][1][0], 0.0, lead[0][1][2]]) if lead else np.zeros(3)
+        if lead:
+            cons = constraints.translated(cons, -offset[0], -offset[2])
+        lengths = [p["end_frame"] - p["start_frame"] for p in run]
+        lengths[0] += len(lead)
+        lengths[-1] += len(trail)
+        asked, at = [], 0
+        for p, n in zip(run, lengths):
+            asked.append({"text": p["text"], "start_frame": at, "end_frame": at + n})
+            at += n
+        request = client.make_request(
+            {"model": self.doc["model"], "generation": self.doc["generation"], "prompts": asked}, cons
+        )
+        return _Job(request, start, end, len(lead), len(trail), offset)
+
+    def assemble(self):
+        """the clips' whole motion per sample: runs without their shared frames, kept clips as shown"""
+        count = max((len(job.samples) for job in self.jobs), default=1)
+        by_start = {job.start: job for job in self.jobs}
+        samples = []
+        for s in range(count):
+            rots, roots = [], []
+            for p in self.doc["prompts"]:
+                if p["id"] in self.kept:
+                    first, end = self.kept[p["id"]]
+                    part = (self.old.local_rots[first:end], self.old.positions[first:end, 0])
+                elif p["start_frame"] in by_start:
+                    part = by_start[p["start_frame"]].own(min(s, len(by_start[p["start_frame"]].samples) - 1))
+                else:
+                    continue
+                rots.append(part[0])
+                roots.append(part[1])
+            samples.append((np.concatenate(rots), np.concatenate(roots)))
+        return samples
 
     def status(self, text, stage, progress=None, detail=""):
         set_status(self.node, self.warning + text, stage, progress, self.started, detail)
@@ -1219,10 +1369,11 @@ class _GenerateJob:
                 _of(self.node).was_auto.add((c["id"], tuple(c["frames"])))
         with hou.undos.disabler():
             write_doc(self.node, d)
-        store_result(self.node, samples, self.key, self.applied, self.sent, self.poses)
+        clips = {p["id"]: [p["start_frame"], p["end_frame"]] for p in self.doc["prompts"]}
+        store_result(self.node, samples, self.key, self.applied, self.sent, self.poses, clips)
         show_slots(self.node)
         update_unapplied(self.node)
-        self.status(text, "done")
+        self.status(" ".join(t for t in (text, self.note) if t), "done")
 
     def step(self):
         elapsed = time.monotonic() - self.started
@@ -1245,20 +1396,29 @@ class _GenerateJob:
                 return False
             self.client.register_session()
             self.folder = tempfile.mkdtemp(prefix="kimodo_")
-            self.job_id = self.client.generate(dict(self.request, output_dir=self.folder))
+            self.job_id = self.client.generate(dict(self.jobs[self.index].request, output_dir=self.folder))
         if self.canceled:
             self.client.cancel(self.job_id)
         job = self.client.job(self.job_id)
         if job["status"] in ("queued", "running"):
             stage = "canceling" if self.canceled else "generating"
-            self.status(f"Generating... {job['progress'] * 100:.0f}%", stage, job["progress"])
+            done = (self.index + job["progress"]) / len(self.jobs)
+            part = f" {self.index + 1} of {len(self.jobs)}" if len(self.jobs) > 1 else ""
+            self.status(f"Generating{part}... {job['progress'] * 100:.0f}%", stage, done)
             return False
         if job["status"] == "done":
             samples = []
             for path in job["npz"]:
                 with np.load(path) as z:
                     samples.append((z["local_rot_mats"], z["posed_joints"][:, 0]))
-            self.finish(f"Done in {elapsed:.1f} s.", samples)
+            self.jobs[self.index].samples = samples
+            self.discard_folder()
+            self.index += 1
+            if self.index < len(self.jobs):
+                self.job_id = None
+                return False
+            self.finish(f"Done in {elapsed:.1f} s.", self.assemble())
+            return True
         elif job["status"] == "canceled":
             self.status("Canceled.", "canceled")
         else:
@@ -1281,7 +1441,15 @@ def generate(node, wait=False, poll=0.25, timeout=600.0):
         set_status(node, "Cannot generate.", "error", detail=_message(e))
         return None
     if gen.unchanged():
-        set_status(node, gen.warning + "Nothing changed since the last Generate.")
+        before = node.evalParm(SHOWN)
+        show_slots(node)
+        moved = " The output has the slots as the timeline has them." if node.evalParm(SHOWN) != before else ""
+        set_status(node, gen.warning + "Nothing changed since the last Generate." + moved)
+        return gen
+    if not gen.jobs:
+        gen.finish(
+            "Nothing to generate: every clip is kept. The output has them as the timeline has them.", gen.assemble()
+        )
         return gen
     mine.running = gen
     if gen.warning and hou.isUIAvailable():

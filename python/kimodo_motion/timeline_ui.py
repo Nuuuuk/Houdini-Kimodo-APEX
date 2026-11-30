@@ -50,6 +50,7 @@ class Canvas(panel_parts.FontSized):
     prompt_resize_requested = QtCore.Signal(str, int)
     prompt_delete_requested = QtCore.Signal(str)
     prompt_select_requested = QtCore.Signal(str)
+    prompt_keep_requested = QtCore.Signal(str, bool)
     slot_trim_requested = QtCore.Signal(str, int, int)
     slot_copy_requested = QtCore.Signal(int)
     add_at_requested = QtCore.Signal(str, int)
@@ -84,6 +85,7 @@ class Canvas(panel_parts.FontSized):
         self.slots = {}
         self.origin = 0
         self.tail = 0
+        self.keepable = set()
         super().__init__()
         self.setMouseTracking(True)
         self.setFocusPolicy(QtCore.Qt.StrongFocus)
@@ -406,11 +408,17 @@ class Canvas(panel_parts.FontSized):
         if event.button() == QtCore.Qt.RightButton and pr is not None:
             menu = QtWidgets.QMenu(self)
             edit = menu.addAction("Edit Text")
+            keep = menu.addAction("Don't Generate")
+            keep.setCheckable(True)
+            keep.setChecked(bool(pr.get(timeline.KEPT)))
+            keep.setEnabled(bool(pr.get(timeline.KEPT)) or pr["id"] in self.keepable)
             delete = menu.addAction("Delete")
             delete.setEnabled(len(self.prompts) > 1)
             chosen = menu.exec(event.globalPosition().toPoint())
             if chosen is edit:
                 self.edit_text(pr["id"])
+            elif chosen is keep:
+                self.prompt_keep_requested.emit(pr["id"], not pr.get(timeline.KEPT))
             elif chosen is delete:
                 self.prompt_delete_requested.emit(pr["id"])
         elif event.button() == QtCore.Qt.LeftButton:
@@ -851,6 +859,16 @@ class Canvas(panel_parts.FontSized):
     def paint_prompt(self, p, look, pr):
         rect = QtCore.QRectF(self.prompt_rect(pr)).adjusted(0.5, 0.5, -0.5, -0.5)
         fill, width = QtGui.QColor(*CLIP_RGB), outline_width()
+        kept = bool(pr.get(timeline.KEPT))
+        if kept:
+            fill = QtGui.QColor(*(round(c * 0.55 + g * 0.45) for c, g in zip(CLIP_RGB, SLOT_RGB))).darker(125)
+            x0, x1 = self.left(pr["start_frame"]), self.left(pr["end_frame"])
+            p.fillRect(
+                QtCore.QRectF(
+                    x0, self.m.ruler_h + self.m.row_h, x1 - x0, self.height() - self.m.ruler_h - self.m.row_h
+                ),
+                QtGui.QColor(0, 0, 0, 55),
+            )
         radius = min(2.0 * width, rect.height() / 3.0)
         p.setPen(QtGui.QPen(fill.darker(170), 1.0))
         p.setBrush(fill)
@@ -877,12 +895,12 @@ class Canvas(panel_parts.FontSized):
             p.setPen(QtGui.QColor(255, 255, 255, 185))
             p.drawText(inner, QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter, length)
             inner.setRight(inner.right() - fm.horizontalAdvance(length) - 8)
-        p.setPen(QtGui.QColor(255, 255, 255))
-        p.drawText(
-            inner,
-            QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
-            fm.elidedText(pr["text"], QtCore.Qt.ElideRight, inner.width()),
-        )
+        p.setPen(QtGui.QColor(255, 255, 255, 200 if kept else 255))
+        text = pr["text"]
+        if kept:
+            room = inner.width() - fm.horizontalAdvance(" (kept)")
+            text = fm.elidedText(text, QtCore.Qt.ElideRight, max(room, 0)) + " (kept)"
+        p.drawText(inner, QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, fm.elidedText(text, QtCore.Qt.ElideRight, inner.width()))
 
     def track_y(self, ctype):
         return self.m.ruler_h + (panel_parts.TRACK_TYPES.index(ctype) + 1) * self.m.row_h + self.m.row_h // 2
@@ -982,6 +1000,7 @@ class Panel(QtWidgets.QWidget):
         canvas.prompt_resize_requested.connect(lambda pid, n: self.edit(timeline_edit.resize_prompt, pid, n))
         canvas.prompt_delete_requested.connect(lambda pid: self.edit(timeline_edit.delete_prompt, pid))
         canvas.prompt_select_requested.connect(lambda pid: self.edit(timeline_edit.select_prompt, pid))
+        canvas.prompt_keep_requested.connect(lambda pid, on: self.edit(timeline_edit.set_kept, pid, on))
         canvas.slot_trim_requested.connect(
             lambda side, start, end: self.edit(timeline_edit.trim_slot, side, start, end)
         )
@@ -1173,6 +1192,7 @@ class Panel(QtWidgets.QWidget):
                     canvas.selected = selected
                     canvas.update()
             canvas.resettable = motion_node.can_reset(node)
+            canvas.keepable = motion_node.keepable(node)
             self.reset_button.setEnabled(bool(canvas.marked) and canvas.can_reset(canvas.marked_runs()))
             if motion_node.is_editing(node) and not canvas.busy_selecting():
                 posed = {(c["id"], f) for c in canvas.markers() for f in (timeline.run_at(c, canvas.frame) or ())}

@@ -23,7 +23,7 @@ def _dropped_text(dropped):
     return f" {motion_node.plural(len(dropped), 'constraint frame')} beyond the end removed."
 
 
-def _write_prompts(node, d, label, selected=None):
+def _write_prompts(node, d, label, selected=None, moved=None):
     """write a doc whose clips changed, and which one is selected"""
     prompts, total = d["prompts"], doc.total_frames(d)
     ids = [p["id"] for p in prompts]
@@ -34,6 +34,8 @@ def _write_prompts(node, d, label, selected=None):
     index = ids.index(selected)
     timeline.keep_path_ends(d, bool(node.evalParm("smooth_root_path")))
     used, old = set(motion_node.constraint_frames(d)), motion_node.raw_poses(node)
+    if moved:
+        old = {moved.get(f, f): p for f, p in old.items() if f in moved or f not in moved.values()}
     raw = {f: p for f, p in old.items() if f in used}
     raw.update({f: motion_node.raw_pose(motion_node.base_pose(node, f)) for f in used if f not in raw})
 
@@ -69,9 +71,41 @@ def set_prompt_text(node, pid, text):
     motion_node.set_status(node, "Prompt changed.")
 
 
+def _clip_number(d, pid):
+    return next(i for i, p in enumerate(d["prompts"], 1) if p["id"] == pid)
+
+
+def set_kept(node, pid, on):
+    """don't generate on a clip, only for one that has a motion of its length"""
+    motion_node.settle(node)
+    d = current_doc(node)
+    prompt = next(p for p in d["prompts"] if p["id"] == pid)
+    number = _clip_number(d, pid)
+    if on and not motion_node.can_keep(node, prompt):
+        motion_node.set_status(node, f"Clip {number} has no motion to keep yet. Generate it first.")
+        return False
+    if not timeline.set_kept(d, pid, on):
+        return False
+    _write_prompts(node, d, f"keep clip {number}" if on else f"generate clip {number} again")
+    motion_node.set_status(
+        node,
+        f"Clip {number} keeps its motion: Generate leaves it alone, and the clips next to it join it."
+        if on
+        else f"Clip {number} is generated again with the next Generate.",
+    )
+    return True
+
+
 def resize_prompt(node, pid, frames):
     motion_node.settle(node)
     d = current_doc(node)
+    if next(p for p in d["prompts"] if p["id"] == pid).get(timeline.KEPT):
+        motion_node.set_status(
+            node,
+            f"Clip {_clip_number(d, pid)} keeps its motion, and so its length. Right-click it and "
+            "turn Don't Generate off to change it.",
+        )
+        return
     dropped = timeline.resize_prompt(d, pid, frames)
     _write_prompts(node, d, "resize prompt")
     length = next(p["end_frame"] - p["start_frame"] for p in d["prompts"] if p["id"] == pid)
@@ -86,9 +120,10 @@ def delete_prompt(node, pid):
     if len(d["prompts"]) < 2:
         motion_node.set_status(node, "The last prompt cannot be deleted.")
         return
-    dropped = timeline.delete_prompt(d, pid)
-    _write_prompts(node, d, "delete prompt")
-    motion_node.set_status(node, f"Prompt deleted. The motion is now {_seconds(doc.total_frames(d))}." + _dropped_text(dropped))
+    removed, moved = timeline.delete_prompt(d, pid)
+    _write_prompts(node, d, "delete prompt", moved=moved)
+    gone = f" with its {motion_node.plural(len(removed), 'constraint frame')}" if removed else ""
+    motion_node.set_status(node, f"Prompt deleted{gone}. The motion is now {_seconds(doc.total_frames(d))}.")
 
 
 def trim_slot(node, side, start, end):
@@ -339,6 +374,7 @@ def paste_runs(node, frame):
         f"{motion_node.plural(len(pasted), 'marker')} pasted at frame {motion_node.frame_number(node, frame)}."
         + _replaced_text(node, replaced, landed & kept)
     )
+    text = " ".join(t for t in (text, motion_node.limit_note(node)) if t)
     if dropped:
         text += f" {motion_node.plural(dropped, 'frame')} past the end of the motion dropped."
     motion_node.set_status(node, text)
