@@ -11,6 +11,7 @@ from . import constraints, doc, skeleton
 SOURCE, BAKE, FRAME_BAKE, ANIMATE, POSE = "rig_source", "motion_on_rig", "pose_on_rig", "animate", "rig_pose"
 STASH = "animation"
 PATCH = "rig_patch"
+RATE = "bake_rate"
 TAG = "kimodo_source"
 SESSION = uuid.uuid4().hex[:8]
 MAX_BAKES = 8
@@ -114,6 +115,9 @@ def _evaluating(node):
 
 def _cooked(node, name):
     inner = node.node(name)
+    if abs(node.evalParm(RATE) - hou.fps()) > 1e-6:
+        with hou.undos.disabler():
+            node.parm(RATE).set(hou.fps())
     with _evaluating(node):
         try:
             geo = inner.geometry()

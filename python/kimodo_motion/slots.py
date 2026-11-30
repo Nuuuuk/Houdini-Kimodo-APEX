@@ -133,18 +133,6 @@ def blend_rotations(a, b, part):
     return a @ axis_angle_to_matrix(turn * np.asarray(part, dtype=np.float64)[..., None])
 
 
-def blend_pose(rots, roots, frame):
-    """(local rots, root) at a frame that needn't be whole"""
-    last = len(rots) - 1
-    frame = min(max(float(frame), 0.0), float(last))
-    whole = int(round(frame))
-    if abs(frame - whole) < 1e-4:
-        return rots[whole], roots[whole]
-    low = min(int(np.floor(frame)), last - 1)
-    part = frame - low
-    return blend_rotations(rots[low], rots[low + 1], part), roots[low] + (roots[low + 1] - roots[low]) * part
-
-
 def runs(prompts):
     """runs of consecutive prompts that aren't kept, one generation each"""
     out, run = [], []

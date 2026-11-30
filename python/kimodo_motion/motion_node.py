@@ -168,29 +168,16 @@ def get_status(node):
 # kimodo frame i is shown at houdini frame i + 1
 def current_frame(node):
     """kimodo frame of houdini's current frame"""
-    return int(round(hou.time() * doc.FPS)) - timeline_start(node)
+    return int(round(hou.frame())) - frame_number(node, 0)
 
 
 def go_to_frame(node, frame):
-    at = (frame + timeline_start(node)) / doc.FPS * hou.fps() + 1.0
-    hou.setFrame(round(at) if abs(at - round(at)) < 1e-6 else at)
+    hou.setFrame(frame_number(node, frame))
 
 
 def frame_number(node, frame):
     """what a kimodo frame is called in the status and the viewer"""
     return frame + 1 + timeline_start(node)
-
-
-def can_pose():
-    """posing needs 30 fps, a rig key on every scene frame"""
-    return abs(hou.fps() - doc.FPS) < 1e-6
-
-
-def no_posing_text():
-    return (
-        f"Posing needs the scene at 30 fps (it is {hou.fps():g}): Kimodo's frames are a thirtieth of a second "
-        "apart. The output plays at its real speed at any rate."
-    )
 
 
 def pose_hint(node):
@@ -1285,7 +1272,7 @@ class _GenerateJob:
         self.note = limit_note(node, self.doc)
         self.folder = None
         self.job_id, self.started, self.canceled, self.proc = None, time.monotonic(), False, None
-        self.warning = ""
+        self.warning = "" if abs(hou.fps() - doc.FPS) < 1e-6 else f"Scene is {hou.fps():g} fps, Kimodo is 30 fps. "
 
     def _neighbor(self, prompt, side, last):
         """[(local rots, hips)] a run shares with what's fixed next to it"""
@@ -1575,9 +1562,6 @@ def edit_pose(node):
         return False
     if viewer in editing_viewers(node):
         return True
-    if not can_pose():
-        set_status(node, no_posing_text())
-        return False
     _of(node).ended = False
     try:
         ensure_rig(node)
@@ -1633,10 +1617,6 @@ def _end_posing(node):
 def _on_enter_state(state, kwargs):
     node = kwargs["node"]
     _of(node).ended = False
-    if not can_pose():
-        _of(node).ended = True
-        set_status(node, no_posing_text())
-        return
     if POSE_STATE_PROBLEM or pose_state() == STOCK_STATE:
         why = POSE_STATE_PROBLEM or "the Kimodo pose state could not be registered"
         set_status(node, f"Posing with SideFX's full animate state: {why}.")
@@ -1849,9 +1829,6 @@ def poll(node):
             if viewer.isCurrentTab() and viewer.currentState() == ANIMATE_STATE and viewer.currentNode() == node:
                 viewer.setCurrentState(STOCK_STATE)
     viewers = editing_viewers(node)
-    if viewers and not mine.ended and not can_pose():
-        mine.ended = True
-        set_status(node, no_posing_text())
     if mine.ended:
         for viewer in [v for v in viewers if v.isCurrentTab()]:
             viewer.enterViewState()
@@ -1895,26 +1872,33 @@ def poll(node):
 def cook(sop):
     """python sop: the shown sample at the current frame"""
     node, geo = sop.parent(), sop.geometry()
-    positions, world = shown_pose(node, hou.time() * doc.FPS)
+    positions, world = shown_pose(node, _shown_at())
     skeleton.write_geometry(
         geo, positions, np.swapaxes(world, -1, -2).reshape(skeleton.NUM_JOINTS, 9), names=skeleton.OUTPUT_NAMES
     )
     skeleton.write_rest_transform(geo)
-    last = (shown_frames(node) - 1) / doc.FPS
+    fps, frames = hou.fps(), shown_frames(node)
     geo.addAttrib(hou.attribType.Global, CLIPINFO, {})
     geo.setGlobalAttribValue(
         CLIPINFO,
         {
             "name": "",
-            "range": hou.Vector2(0.0, last),
-            "rate": float(doc.FPS),
-            "source_range": hou.Vector2(0.0, last),
+            "range": hou.Vector2(0.0, (frames - 1) / fps),
+            "rate": float(fps),
+            "source_range": hou.Vector2(0.0, (frames - 1) / doc.FPS),
             "source_rate": float(doc.FPS),
         },
     )
+    geo.addAttrib(hou.attribType.Global, FRAMES, 0)
+    geo.setGlobalAttribValue(FRAMES, int(frames))
 
 
-CLIPINFO = "clipinfo"
+CLIPINFO, FRAMES = "clipinfo", "kimodo_frames"
+
+
+def _shown_at():
+    """where houdini's frame is in what the node shows, not whole between two scene frames"""
+    return hou.frame() - 1.0
 
 
 def _shown_lengths(node):
@@ -2309,7 +2293,7 @@ def cook_body_mesh(sop):
 def cook_body(sop):
     """python sop: the body on the shown sample"""
     geo, skin = sop.geometry(), _skin()
-    positions, world = shown_pose(sop.parent(), hou.time() * doc.FPS)
+    positions, world = shown_pose(sop.parent(), _shown_at())
     if skin is None or geo.intrinsicValue("pointcount") != len(skin.vertices):
         return
     vertices, normals = skin.posed(positions, world)
@@ -2323,7 +2307,7 @@ def posed_body(node, frame, rig_pose):
     if skin is None:
         return None
     if slot_at(node, frame) is not None:
-        return skin.posed(*shown_pose(node, hou.time() * doc.FPS))
+        return skin.posed(*shown_pose(node, _shown_at()))
     types = _types(node).get(frame, set())
     if types - {"root2d"}:
         local, root = _frame_pose(shown_motion(node), frame)
@@ -2447,6 +2431,7 @@ def _bake_frame(node):
 def cook_rig_source(sop):
     """python sop: the motion the rig follows"""
     node = sop.parent()
+    node.evalParm(rig.RATE)
     _write_pose(sop.geometry(), *_motion_pose(_rig_motion(node), _bake_frame(node)), True)
 
 
@@ -2454,6 +2439,7 @@ def cook_pose_source(sop):
     """python sop: the same motion with the stored poses on their frames"""
     node = sop.parent()
     node.evalParm("lent_pose")
+    node.evalParm(rig.RATE)
     if _of(node).lent is not None:
         return _write_pose(sop.geometry(), *_of(node).lent, True)
     frame, motion = _bake_frame(node), _rig_motion(node)

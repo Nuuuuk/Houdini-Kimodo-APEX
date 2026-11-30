@@ -80,7 +80,21 @@ def timing(node, side, geo):
             f"{label}: its clipinfo says {start:g} to {end:g} s at {rate:g} fps, which is not a length. Set "
             f"them under Inputs: {label} Length and Rate, Set Here."
         )
+    try:
+        first, last = (float(v) for v in info["source_range"])
+        own = float(info["source_rate"])
+    except (KeyError, TypeError, ValueError):
+        own = 0.0
+    if own > 0 and abs((last - first) - (end - start)) < 0.5 / own:
+        rate = own
     return start, end, rate
+
+
+def _own_frames(geo):
+    """frames of a kimodo motion node's animation, 0 for anything else"""
+    if geo.findGlobalAttrib(motion_node.FRAMES) is None:
+        return 0
+    return max(int(geo.attribValue(motion_node.FRAMES)), 0)
 
 
 def _order(geo):
@@ -129,14 +143,17 @@ def read(node, side, progress=None):
             f"{label}: {source.name()} is not a KineFX skeleton (its points have no name and transform). "
             "An APEX rig or a mesh is not an input: wire in the animated skeleton."
         )
-    start, end, rate = timing(node, side, geo)
-    times = slots.sample_times(start, end, rate)
+    own = _own_frames(geo) if node.parm(f"{side}_timing").evalAsString() != "set" else 0
+    if own:
+        frames, rate, seconds = np.arange(own) + 1.0, float(doc.FPS), (own - 1) / doc.FPS
+    else:
+        start, end, rate = timing(node, side, geo)
+        frames, seconds = slots.sample_times(start, end, rate) * hou.fps() + 1.0, float(end - start)
     exact = is_soma(geo)
     reader = inner if exact else node.node(f"soma_{side}")
     rots, roots, order = [], [], None
-    for i, t in enumerate(times):
-        frame = t * hou.fps() + 1.0
-        geo = _geometry(reader, round(frame) if abs(frame - round(frame)) < 1e-6 else frame)
+    for i, frame in enumerate(frames):
+        geo = _geometry(reader, round(frame) if abs(frame - round(frame)) < 1e-6 else float(frame))
         if geo is None or (not exact and reader.errors()):
             raise InputError(_why(node, side, source))
         order = order or _order(geo)
@@ -146,9 +163,9 @@ def read(node, side, progress=None):
         rots.append(local)
         roots.append(root)
         if progress is not None:
-            progress((i + 1) / len(times))
+            progress((i + 1) / len(frames))
     rots, roots = slots.resample(np.array(rots), np.array(roots), rate, doc.FPS)
-    return rots, roots, {"name": source.name(), "rate": rate, "exact": exact, "seconds": float(end - start)}
+    return rots, roots, {"name": source.name(), "rate": rate, "exact": exact, "seconds": seconds}
 
 
 def _why(node, side, source):
