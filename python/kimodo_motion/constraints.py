@@ -113,6 +113,49 @@ def to_kimodo_json(constraints, pose_source):
     return out
 
 
+def window(cjson, start, end, shift=0):
+    """a json list cut to start..end and shifted, an entry left without a frame is dropped"""
+    out = []
+    for entry in cjson:
+        keep = [i for i, frame in enumerate(entry["frame_indices"]) if start <= frame < end]
+        if keep:
+            out.append(
+                {
+                    k: (
+                        v
+                        if k == "type"
+                        else [x + shift for x in (v[i] for i in keep)]
+                        if k == "frame_indices"
+                        else [v[i] for i in keep]
+                    )
+                    for k, v in entry.items()
+                }
+            )
+    return out
+
+
+JOIN_TYPES = ("fullbody", "left-hand", "right-hand", "left-foot", "right-foot")
+
+
+def pose_entry(poses, first=0):
+    """json entries pinning consecutive frames from first: what a run shares with a fixed neighbor"""
+    frames = list(range(first, first + len(poses)))
+    by_frame = dict(zip(frames, poses))
+    return to_kimodo_json([{"type": t, "frames": frames} for t in JOIN_TYPES], lambda frame: Pose(*by_frame[frame]))
+
+
+def translated(cjson, x, z):
+    out = []
+    for entry in cjson:
+        entry = dict(entry)
+        if "root_positions" in entry:
+            entry["root_positions"] = [[p[0] + x, p[1], p[2] + z] for p in entry["root_positions"]]
+        if "smooth_root_2d" in entry:
+            entry["smooth_root_2d"] = [[p[0] + x, p[1] + z] for p in entry["smooth_root_2d"]]
+        out.append(entry)
+    return out
+
+
 _axis_angles = {}
 
 

@@ -83,9 +83,20 @@ def motion_frames(node):
     return doc.total_frames(doc.loads(node.parm("kimodo_doc").unexpandedString()))
 
 
+def first(node):
+    """houdini frame of kimodo frame 0"""
+    return node.evalParm("motion_start") + 1
+
+
 def tag_for(node, source):
     """tag of a stash built in this session for a source"""
-    return f"{source}|{motion_frames(node)}|{SESSION}"
+    return f"{source}|{motion_frames(node)}|{first(node)}|{hou.fps():g}|{SESSION}"
+
+
+def of_this_rate(tag):
+    """was this stash built at the scene's frame rate"""
+    parts = (tag or "").split("|")
+    return len(parts) >= 5 and parts[-2] == f"{hou.fps():g}"
 
 
 @contextlib.contextmanager
@@ -119,17 +130,17 @@ def _cooked(node, name):
     return geo
 
 
-def table(top, frames):
+def table(top, frames, start=1):
     found = channels(top)
     names = sorted(found)
     values = np.empty((len(names), frames))
     for i, name in enumerate(names):
         prim = found[name]
         keys = prim.keyFrames()
-        if len(keys) == frames and keys[0] == 1.0 and keys[-1] == float(frames):
+        if len(keys) == frames and keys[0] == float(start) and keys[-1] == float(start + frames - 1):
             values[i] = prim.keyValues()
         else:
-            values[i] = [prim.eval(float(hf)) for hf in range(1, frames + 1)]
+            values[i] = [prim.eval(float(hf)) for hf in range(start, start + frames)]
     return names, values
 
 
@@ -141,13 +152,18 @@ def base(node, source):
         return kept[tag]
     top = hou.Geometry(_cooked(node, BAKE))
     top.deletePrims([p for p in top.prims() if p.attribValue("name") != "animation"])
-    frames = motion_frames(node)
+    frames, start = motion_frames(node), first(node)
     found = channels(top)
-    if not found or any(len(prim.keyFrames()) != frames for prim in found.values()):
+
+    def baked(prim):
+        keys = np.asarray(prim.keyFrames())
+        return int(((keys >= start - 0.5) & (keys < start + frames - 0.5)).sum())
+
+    if not found or any(baked(prim) != frames for prim in found.values()):
         raise NotReady("the bake does not have a key on every frame")
     if len(kept) >= MAX_BAKES:
         kept.pop(next(iter(kept)))
-    kept[tag] = (top, *table(top, frames))
+    kept[tag] = (top, *table(top, frames, first(node)))
     return kept[tag]
 
 
@@ -162,29 +178,38 @@ def bake_seconds(node, frames):
 
 def frame_keys(node, frames):
     """{frame: {channel: value}} baked for single frames"""
-    frames, out = sorted(frames), {}
+    frames, out, start = sorted(frames), {}, first(node)
     runs = [[f, f] for i, f in enumerate(frames) if i == 0 or f != frames[i - 1] + 1]
     for run in runs:
         while run[1] + 1 in frames:
             run[1] += 1
-    for first, last in runs:
+    for begin, end in runs:
         with hou.undos.disabler():
-            node.parmTuple(PATCH).set((first + 1, last + 1))
+            node.parmTuple(PATCH).set((begin + start, end + start))
         for name, prim in channels(_cooked(node, FRAME_BAKE)).items():
             at, values = np.array(prim.keyFrames()), prim.keyValues()
-            for frame in range(first, last + 1):
-                out.setdefault(frame, {})[name] = values[int(np.abs(at - (frame + 1)).argmin())]
+            for frame in range(begin, end + 1):
+                out.setdefault(frame, {})[name] = values[int(np.abs(at - (frame + start)).argmin())]
     return out
 
 
-def _with_keys(top, keys):
+def _with_keys(top, keys, start):
 
     def write(geo):
         for prim in geo.prims():
             name = prim.attribValue("name")
+            at = None
             for frame, values in keys.items():
-                if name in values and prim.hasKeyAtFrame(float(frame + 1)):
-                    prim.setKeyValue(float(frame + 1), values[name])
+                if name not in values:
+                    continue
+                if at is None:
+                    at = np.asarray(prim.keyFrames())
+                if not len(at):
+                    break
+                nearest = float(at[np.abs(at - (frame + start)).argmin()])
+                # sidefx's bake doesn't put its keys exactly on whole frames
+                if abs(nearest - (frame + start)) < 0.5:
+                    prim.setKeyValue(nearest, values[name])
 
     return _edited_copy(top, write)
 
@@ -237,7 +262,7 @@ def build(node, source, frames):
     """the stash for a source: its bake with the keys of these frames"""
     top = base(node, source)[0]
     keys = frame_keys(node, frames) if frames else {}
-    _set_stash(node, _with_keys(top, keys) if keys else hou.Geometry(top), tag_for(node, source))
+    _set_stash(node, _with_keys(top, keys, first(node)) if keys else hou.Geometry(top), tag_for(node, source))
 
 
 def put_frames(node, source, baked=(), freed=()):
@@ -248,11 +273,11 @@ def put_frames(node, source, baked=(), freed=()):
         keys.update({frame: dict(zip(names, values[:, frame].tolist())) for frame in freed})
     if keys:
         old = stash(node)
-        _set_stash(node, _with_keys(old, keys), old.attribValue(TAG))
+        _set_stash(node, _with_keys(old, keys, first(node)), old.attribValue(TAG))
 
 
 def stash_table(node):
-    return table(stash(node), motion_frames(node))
+    return table(stash(node), motion_frames(node), first(node))
 
 
 _TARGETS = {
@@ -288,13 +313,14 @@ def pasted_channels(ctype, keep_root=False):
 
 
 def keys_at(node, frame):
-    return {name: prim.eval(float(frame + 1)) for name, prim in channels(stash(node)).items()}
+    at = float(frame + first(node))
+    return {name: prim.eval(at) for name, prim in channels(stash(node)).items()}
 
 
 def set_keys(node, frame, values):
     old = stash(node)
     tag = old.attribValue(TAG) if old.findGlobalAttrib(TAG) is not None else ""
-    _set_stash(node, _with_keys(old, {frame: values}), tag)
+    _set_stash(node, _with_keys(old, {frame: values}, first(node)), tag)
 
 
 CONTROLS_PATH = "/soma.char/Base.rig/"
@@ -320,7 +346,7 @@ def selected_by_selectors():
 def _evaluate(node, name, frame):
     with _evaluating(node):
         try:
-            geo = node.node(name).geometryAtFrame(frame + 1)
+            geo = node.node(name).geometryAtFrame(frame + first(node))
         except hou.OperationInterrupted:
             raise NotReady("the rig's evaluation was interrupted") from None
     if geo is None or not len(geo.points()):
@@ -330,7 +356,7 @@ def _evaluate(node, name, frame):
             raise NotReady("the rig is being evaluated")
         if "interrupted" in errors.lower():
             raise NotReady("the rig's evaluation was interrupted")
-        raise hou.Error(f"The rig has no pose at frame {frame + 1}: {errors or 'empty output'}")
+        raise hou.Error(f"The rig has no pose at frame {frame + first(node)}: {errors or 'empty output'}")
     return pose_from_geometry(geo)
 
 
