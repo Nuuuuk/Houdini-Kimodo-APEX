@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import copy
 import functools
 import hashlib
 import io
@@ -46,6 +47,8 @@ class _NodeState:
         self.foreign = None
         self.rig_motion = None
         self.result = None
+        self.shown_slots = None
+        self.lent = None
 
 
 _nodes = {}
@@ -165,12 +168,17 @@ def get_status(node):
 # kimodo frame i is shown at houdini frame i + 1
 def current_frame(node):
     """kimodo frame of houdini's current frame"""
-    return int(round(hou.time() * doc.FPS))
+    return int(round(hou.time() * doc.FPS)) - timeline_start(node)
 
 
 def go_to_frame(node, frame):
-    at = frame / doc.FPS * hou.fps() + 1.0
+    at = (frame + timeline_start(node)) / doc.FPS * hou.fps() + 1.0
     hou.setFrame(round(at) if abs(at - round(at)) < 1e-6 else at)
+
+
+def frame_number(node, frame):
+    """what a kimodo frame is called in the status and the viewer"""
+    return frame + 1 + timeline_start(node)
 
 
 def can_pose():
@@ -192,11 +200,14 @@ def pose_hint(node):
     frame = current_frame(node)
     on_frame = _types(node).get(frame, ())
     types = [t for t in doc.CONSTRAINT_TYPES if t in on_frame]
-    finish = "Esc to finish."
+    finish, number = "Esc to finish.", frame_number(node, frame)
+    side = slot_at(node, frame)
+    if side is not None:
+        return f"Frame {number} is in {slots.LABELS[side]}, which cannot be posed. {finish}"
     if not types:
-        return f"Posing frame {frame + 1}. {finish}"
+        return f"Posing frame {number}. {finish}"
     if "fullbody" in types:
-        return f"Posing frame {frame + 1}: Full-Body pins the whole pose. {finish}"
+        return f"Posing frame {number}: Full-Body pins the whole pose. {finish}"
     hands, feet = sum(t.endswith("hand") for t in types), sum(t.endswith("foot") for t in types)
     parts = [("the hand", "both hands")[hands - 1]] if hands else []
     parts += [("the foot", "both feet")[feet - 1]] if feet else []
@@ -205,7 +216,7 @@ def pose_hint(node):
     labels = [TYPE_LABELS[t] for t in types]
     names = labels[0] if len(labels) == 1 else ", ".join(labels[:-1]) + " and " + labels[-1]
     pinned = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
-    return f"Posing frame {frame + 1}: {names} {'pins' if len(labels) == 1 else 'pin'} {pinned}. {finish}"
+    return f"Posing frame {number}: {names} {'pins' if len(labels) == 1 else 'pin'} {pinned}. {finish}"
 
 
 def clear_error(node):
@@ -508,6 +519,9 @@ def ensure_rig(node):
     if node.evalParm("motion_frames") != motion_frames(node):
         with hou.undos.disabler():
             node.parm("motion_frames").set(motion_frames(node))
+    if node.evalParm(START) != timeline_start(node):
+        with hou.undos.disabler():
+            node.parm(START).set(timeline_start(node))
     if rig.current(node, source):
         return False
     if _undone_animation(node) is not None:
@@ -663,14 +677,14 @@ def _write_automatic(node, d, added, removed):
         if added:
             set_status(
                 node,
-                f"Full-Body keyframe added at frame {added[0] + 1}."
+                f"Full-Body keyframe added at frame {frame_number(node, added[0])}."
                 if len(added) == 1
                 else f"Full-Body keyframes added at {len(added)} edited frames.",
             )
         else:
             set_status(
                 node,
-                f"Full-Body keyframe removed at frame {removed[0] + 1}."
+                f"Full-Body keyframe removed at frame {frame_number(node, removed[0])}."
                 if len(removed) == 1
                 else f"Full-Body keyframes removed at {len(removed)} frames.",
             )
@@ -761,7 +775,7 @@ def _redraw_posing(node):
 
 def add_constraint(node, ctype, frame):
     if not 0 <= frame < doc.total_frames(doc_from_parms(node)):
-        set_status(node, f"Frame {frame + 1} is outside the motion.")
+        set_status(node, outside_text(node, frame))
         return None
     settle(node)
     d = read_doc(node)
@@ -777,11 +791,11 @@ def add_constraint(node, ctype, frame):
         node,
         d,
         raw,
-        f"add {TYPE_LABELS[ctype]} keyframe at frame {frame + 1}",
+        f"add {TYPE_LABELS[ctype]} keyframe at frame {frame_number(node, frame)}",
         [frame] if had and taken(types_at(d)[frame]) != before else [],
         settled=[frame],
     )
-    set_status(node, f"{TYPE_LABELS[ctype]} keyframe added at frame {frame + 1}.")
+    set_status(node, f"{TYPE_LABELS[ctype]} keyframe added at frame {frame_number(node, frame)}.")
     return cid
 
 
@@ -791,8 +805,40 @@ _copied = {}
 def copy_pose(node, frame):
     ensure_rig(node)
     flush(node)
-    _copied.update(keys=rig.keys_at(node, frame), frame=frame)
-    set_status(node, f"Pose of frame {frame + 1} copied.")
+    _copied.update(keys=rig.keys_at(node, frame), frame=frame, number=frame_number(node, frame))
+    set_status(node, f"Pose of frame {frame_number(node, frame)} copied.")
+
+
+def copy_slot_pose(node, frame):
+    """copy a slot frame's pose for paste_pose, as the rig would hold it"""
+    side = slot_at(node, frame)
+    motion = slot_motion(node, side) if side else None
+    if motion is None:
+        set_status(node, outside_text(node, frame))
+        return False
+    i = frame + len(motion[0]) if side == "before" else frame - motion_frames(node)
+    ensure_rig(node)
+    flush(node)
+    _copied.update(keys=_keys_of_pose(node, motion[0][i], motion[1][i]), frame=frame, number=frame_number(node, frame))
+    set_status(node, f"Pose of frame {frame_number(node, frame)}, in {slots.LABELS[side]}, copied.")
+    return True
+
+
+def _keys_of_pose(node, local, root):
+    """rig keys for a pose that's on none of the rig's frames, lent to the single frame bake"""
+    mine = _of(node)
+
+    def again():
+        with hou.undos.disabler():
+            node.parm("lent_pose").set(node.evalParm("lent_pose") + 1)
+
+    mine.lent = skeleton.fk(local, root)
+    try:
+        again()
+        return rig.frame_keys(node, [0])[0]
+    finally:
+        mine.lent = None
+        again()
 
 
 def has_copied_pose():
@@ -805,7 +851,7 @@ def paste_pose(node, ctype, frame, keep_root=False):
         set_status(node, "No pose copied yet: right-click a marker, Copy Pose.")
         return None
     if not 0 <= frame < doc.total_frames(doc_from_parms(node)):
-        set_status(node, f"Frame {frame + 1} is outside the motion.")
+        set_status(node, outside_text(node, frame))
         return None
     ensure_rig(node)
     settle(node)
@@ -823,7 +869,7 @@ def paste_pose(node, ctype, frame, keep_root=False):
     entry.pop("auto", None)
     entry.pop(timeline.LOCKED, None)
     raw = dict(raw_poses(node))
-    label = f"paste pose at frame {frame + 1}"
+    label = f"paste pose at frame {frame_number(node, frame)}"
     with hou.undos.group(OWN_UNDO + label):
         rig.set_keys(node, frame, keys)
         pose = rig.pose(node, frame)
@@ -833,7 +879,7 @@ def paste_pose(node, ctype, frame, keep_root=False):
     what = {"fullbody": "Pose only" if keep_root else "Pose and root", "root2d": "Root"}.get(
         ctype, f"{TYPE_LABELS[ctype]} pose"
     )
-    set_status(node, f"{what} of frame {_copied['frame'] + 1} pasted at frame {frame + 1}.")
+    set_status(node, f"{what} of frame {_copied['number']} pasted at frame {frame_number(node, frame)}.")
     return entry["id"]
 
 
@@ -1174,6 +1220,7 @@ class _GenerateJob:
         with hou.undos.disabler():
             write_doc(self.node, d)
         store_result(self.node, samples, self.key, self.applied, self.sent, self.poses)
+        show_slots(self.node)
         update_unapplied(self.node)
         self.status(text, "done")
 
@@ -1524,7 +1571,7 @@ def _report_undo(node, event):
     else:
         was, now = (json.loads(texts[1]) if texts[1].strip() else {} for texts in (before, sign))
         frames = [int(f) for f in set(was) | set(now) if was.get(f) != now.get(f)]
-        what = f"pose at frame {frames[0] + 1}" if len(frames) == 1 else "pose edit"
+        what = f"pose at frame {frame_number(node, frames[0])}" if len(frames) == 1 else "pose edit"
     mine.reported = event[3]
     set_status(node, f"{event[0]}: {what}.")
 
@@ -1566,7 +1613,8 @@ def show_pinned_controls(node, viewer):
         return
     shown = _of(node).shown
     everything = rig.pose_controls()
-    pinned = pinned_at(read_doc(node), current_frame(node))
+    frame = current_frame(node)
+    pinned = set() if slot_at(node, frame) else pinned_at(read_doc(node), frame)
     pinned = everything if pinned is None else pinned
     state = scu.getAnimateState(viewer)
     if state is None:
@@ -1698,18 +1746,174 @@ def cook(sop):
 CLIPINFO = "clipinfo"
 
 
+def _shown_lengths(node):
+    """frames and motions of before, the clips and after as the node shows them"""
+    shown, motion = _shown_slots(node), shown_motion(node)
+    before, after = shown.get("before"), shown.get("after")
+    clips = motion.num_frames if motion is not None else motion_frames(node)
+    return (len(before[0]) if before else 0), clips, (len(after[0]) if after else 0), before, motion, after
+
+
 def shown_frames(node):
-    motion = shown_motion(node)
-    return motion.num_frames if motion is not None else motion_frames(node)
+    return sum(_shown_lengths(node)[:3])
+
+
+def _shown_frame(node, frame):
+    """(local rots, hips) the node shows on a whole frame, None on a frame of the generated motion"""
+    b, c, a, before, motion, after = _shown_lengths(node)
+    part, i = slots.locate(frame, b, c, a)
+    if part == "before":
+        return before[0][i], before[1][i]
+    if part == "after":
+        return after[0][i], after[1][i]
+    return None, i
 
 
 def shown_pose(node, at):
     """joint positions and world rotations of what the node shows at a frame, whole or not"""
     motion = shown_motion(node)
     whole = int(round(at))
-    if motion is None or abs(at - whole) < 1e-4:
-        return _motion_pose(motion, whole)
-    return skeleton.fk(*slots.blend_pose(motion.local_rots, motion.positions[:, 0], at))
+    if abs(at - whole) < 1e-4:
+        local, root = _shown_frame(node, whole)
+        return _motion_pose(motion, root) if local is None else skeleton.fk(local, root)
+    low = int(np.floor(at))
+    ends = []
+    for frame in (low, low + 1):
+        local, root = _shown_frame(node, frame)
+        ends.append(_frame_pose(motion, root) if local is None else (local, root))
+    (rot_a, root_a), (rot_b, root_b) = ends
+    part = at - low
+    return skeleton.fk(slots.blend_rotations(rot_a, rot_b, part), root_a + (root_b - root_a) * part)
+
+
+SLOTS, INPUTS, SHOWN, START = "kimodo_slots", "kimodo_inputs", "shown_slots", "motion_start"
+
+
+@functools.lru_cache(maxsize=16)
+def _slots_of(text):
+    return slots.loads(text)
+
+
+def _slots(node):
+    """the slots doc, don't modify"""
+    return _slots_of(node.parm(SLOTS).unexpandedString())
+
+
+def slots_of(node):
+    return copy.deepcopy(_slots(node))
+
+
+def timeline_start(node):
+    """frames the before slot takes, the doc's frames count from the first clip"""
+    return slots.length(_slots(node), "before")
+
+
+def slot_at(node, frame):
+    """'before' or 'after' for a frame inside that slot, else None"""
+    found = _slots(node)
+    if frame < 0:
+        return "before" if frame >= -slots.length(found, "before") else None
+    past = frame - motion_frames(node)
+    return "after" if 0 <= past < slots.length(found, "after") else None
+
+
+def outside_text(node, frame):
+    side = slot_at(node, frame)
+    number = frame_number(node, frame)
+    if side is not None:
+        return f"Frame {number} is in {slots.LABELS[side]}: a slot takes no keyframes."
+    return f"Frame {number} is outside the motion."
+
+
+_inputs = {}
+
+
+def input_motion(node, slot_id):
+    """a slot's stored motion by its id, read once per session"""
+    if slot_id not in _inputs:
+        text = node.parm(INPUTS).unexpandedString()
+        packed = (json.loads(text) if text else {}).get(slot_id)
+        if packed is None:
+            return None
+        if len(_inputs) >= 8:
+            _inputs.pop(next(iter(_inputs)))
+        with np.load(io.BytesIO(base64.b64decode(packed))) as z:
+            _inputs[slot_id] = (constraints.axis_angle_to_matrix(z["r"].astype(np.float64)), z["p"].astype(np.float64))
+    return _inputs[slot_id]
+
+
+def slot_motion(node, side):
+    """(rots, hips) of a slot as it's trimmed, None without it"""
+    found = _slots(node)
+    motion = input_motion(node, found[side]["id"]) if side in found else None
+    if motion is None:
+        return None
+    start, end = slots.window(found, side)
+    return motion[0][start:end], motion[1][start:end]
+
+
+def _shown_text(found):
+    return (
+        json.dumps(
+            {side: {"id": slot["id"], "window": list(slots.window(found, side))} for side, slot in found.items()},
+            sort_keys=True,
+        )
+        if found
+        else ""
+    )
+
+
+def _shown_slots(node):
+    """{side: (rots, hips)} of the slots as the output shows them"""
+    text, mine = node.evalParm(SHOWN), _of(node)
+    if mine.shown_slots is None or mine.shown_slots[0] != text:
+        parts = {}
+        for side, entry in (json.loads(text) if text else {}).items():
+            motion = input_motion(node, entry["id"])
+            if motion is not None:
+                start, end = entry["window"]
+                parts[side] = (motion[0][start:end], motion[1][start:end])
+        mine.shown_slots = (text, parts)
+    return mine.shown_slots[1]
+
+
+def show_slots(node):
+    """the output takes the slots as the timeline has them now, no undo step"""
+    text = _shown_text(_slots(node))
+    if node.evalParm(SHOWN) != text:
+        with hou.undos.disabler():
+            node.parm(SHOWN).set(text)
+
+
+def write_slots(node, found, motions=None, label="trim"):
+    """a new slots doc, and the motions of an import, as one undo step"""
+    with hou.undos.group(OWN_UNDO + label):
+        if motions is not None:
+            node.parm(INPUTS).set(
+                json.dumps({sid: pack_sample(*motion) for sid, motion in motions.items()}) if motions else ""
+            )
+            node.parm(SHOWN).set(_shown_text(found))
+        node.parm(SLOTS).set(slots.dumps(found) if found else "")
+        node.parm(START).set(slots.length(found, "before"))
+    own_step()
+    _of(node).shown = {}
+    show_notice(node)
+
+
+def is_generating(node):
+    return _of(node).running is not None
+
+
+def cook_soma_target(sop):
+    """python sop: the rest pose with the output's names, what an input gets retargeted onto"""
+    geo = sop.geometry()
+    skeleton.write_geometry(
+        geo,
+        skeleton.rest_positions(),
+        np.tile(np.eye(3).reshape(9), (skeleton.NUM_JOINTS, 1)),
+        names=skeleton.OUTPUT_NAMES,
+    )
+    skeleton.write_rest_transform(geo)
 
 
 UNAPPLIED_WARNING = "Edited poses not applied. Press Generate."
@@ -1969,7 +2173,7 @@ def constraint_label(node, frame):
     types = _types(node).get(frame)
     if not types:
         return ""
-    return " + ".join(TYPE_LABELS[t] for t in doc.CONSTRAINT_TYPES if t in types) + f" @ {frame + 1}"
+    return " + ".join(TYPE_LABELS[t] for t in doc.CONSTRAINT_TYPES if t in types) + f" @ {frame_number(node, frame)}"
 
 
 @_once_per(lambda node: (*_shown_sign(node), node.evalParm("show_poses")))
@@ -2064,7 +2268,7 @@ def _composed(node, motion, frame):
 
 def _bake_frame(node):
     """the kimodo frame the rig's bakes are asked for, they go through houdini's frames one by one"""
-    return int(round(hou.frame())) - 1
+    return int(round(hou.frame())) - rig.first(node)
 
 
 def cook_rig_source(sop):
@@ -2076,5 +2280,8 @@ def cook_rig_source(sop):
 def cook_pose_source(sop):
     """python sop: the same motion with the stored poses on their frames"""
     node = sop.parent()
+    node.evalParm("lent_pose")
+    if _of(node).lent is not None:
+        return _write_pose(sop.geometry(), *_of(node).lent, True)
     frame, motion = _bake_frame(node), _rig_motion(node)
     _write_pose(sop.geometry(), *_composed(node, motion, frame), True, _held_turn(node, motion, frame))
