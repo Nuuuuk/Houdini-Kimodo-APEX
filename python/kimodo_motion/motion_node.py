@@ -287,6 +287,8 @@ def _undone_animation(node, table=None):
     if top is None or rig.damaged(top) or not link.foreign:
         return None
     tag, shown, bases = rig.stash_tag(node), rig.tag_for(node, shown_result(node)), rig.bases(node)
+    if not rig.of_this_rate(tag):
+        return None
     if tag == shown:
         others = [t for t in bases if t != shown and t in link.pose_of]
         if not others or shown not in bases:
@@ -1116,8 +1118,9 @@ def import_folder(node, folder, what=None):
         raise hou.Error(f"{name}: constraints up to frame {last + 1}, its clips last {total} frames.")
     d, start = read_doc(node), 0
     d["prompts"] = []
-    for n, (text, frames) in enumerate(clips, 1):
-        d["prompts"].append({"id": f"p{n}", "text": text, "start_frame": start, "end_frame": start + frames})
+    for text, frames in clips:
+        d["prompts"].append({"id": "", "text": text, "start_frame": start, "end_frame": start + frames})
+        d["prompts"][-1]["id"] = timeline._new_id({"prompts": d["prompts"][:-1]}, "prompts", "p", clip_spans(node))
         start += frames
     d["constraints"] = cons
     raw = {}
@@ -2319,6 +2322,8 @@ def posed_body(node, frame, rig_pose):
     skin = _skin()
     if skin is None:
         return None
+    if slot_at(node, frame) is not None:
+        return skin.posed(*shown_pose(node, hou.time() * doc.FPS))
     types = _types(node).get(frame, set())
     if types - {"root2d"}:
         local, root = _frame_pose(shown_motion(node), frame)

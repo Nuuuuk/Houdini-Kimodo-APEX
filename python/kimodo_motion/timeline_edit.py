@@ -49,7 +49,7 @@ def _write_prompts(node, d, label, selected=None, moved=None):
 def add_prompt(node):
     motion_node.settle(node)
     d = current_doc(node)
-    pid = timeline.add_prompt(d)
+    pid = timeline.add_prompt(d, taken=motion_node.clip_spans(node))
     _write_prompts(node, d, "add prompt", selected=pid)
     motion_node.set_status(node, f"Prompt added. The motion is now {_seconds(doc.total_frames(d))}.")
     return pid

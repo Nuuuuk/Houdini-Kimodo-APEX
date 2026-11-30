@@ -22,8 +22,8 @@ def run_at(constraint, frame):
     return next((r for r in runs(constraint["frames"]) if r[0] <= frame <= r[-1]), None)
 
 
-def _new_id(d, key, prefix):
-    used = {x["id"] for x in d[key]}
+def _new_id(d, key, prefix, taken=()):
+    used = {x["id"] for x in d[key]} | set(taken)
     return next(f"{prefix}{n}" for n in range(1, len(used) + 2) if f"{prefix}{n}" not in used)
 
 
@@ -58,9 +58,9 @@ def _lengths(d):
     return [p["end_frame"] - p["start_frame"] for p in d["prompts"]]
 
 
-def add_prompt(d, text=NEW_PROMPT_TEXT, frames=NEW_PROMPT_FRAMES):
+def add_prompt(d, text=NEW_PROMPT_TEXT, frames=NEW_PROMPT_FRAMES, taken=()):
     start = doc.total_frames(d)
-    pid = _new_id(d, "prompts", "p")
+    pid = _new_id(d, "prompts", "p", taken)
     d["prompts"].append({"id": pid, "text": text, "start_frame": start, "end_frame": start + frames})
     return pid
 

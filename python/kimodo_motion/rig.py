@@ -90,7 +90,13 @@ def first(node):
 
 def tag_for(node, source):
     """tag of a stash built in this session for a source"""
-    return f"{source}|{motion_frames(node)}|{first(node)}|{SESSION}"
+    return f"{source}|{motion_frames(node)}|{first(node)}|{hou.fps():g}|{SESSION}"
+
+
+def of_this_rate(tag):
+    """was this stash built at the scene's frame rate"""
+    parts = (tag or "").split("|")
+    return len(parts) >= 5 and parts[-2] == f"{hou.fps():g}"
 
 
 @contextlib.contextmanager
@@ -150,8 +156,8 @@ def base(node, source):
     found = channels(top)
 
     def baked(prim):
-        keys = prim.keyFrames()
-        return len(keys) - (1 if keys and keys[0] < start - 0.5 else 0)
+        keys = np.asarray(prim.keyFrames())
+        return int(((keys >= start - 0.5) & (keys < start + frames - 0.5)).sum())
 
     if not found or any(baked(prim) != frames for prim in found.values()):
         raise NotReady("the bake does not have a key on every frame")
@@ -192,9 +198,18 @@ def _with_keys(top, keys, start):
     def write(geo):
         for prim in geo.prims():
             name = prim.attribValue("name")
+            at = None
             for frame, values in keys.items():
-                if name in values and prim.hasKeyAtFrame(float(frame + start)):
-                    prim.setKeyValue(float(frame + start), values[name])
+                if name not in values:
+                    continue
+                if at is None:
+                    at = np.asarray(prim.keyFrames())
+                if not len(at):
+                    break
+                nearest = float(at[np.abs(at - (frame + start)).argmin()])
+                # sidefx's bake doesn't put its keys exactly on whole frames
+                if abs(nearest - (frame + start)) < 0.5:
+                    prim.setKeyValue(nearest, values[name])
 
     return _edited_copy(top, write)
 
