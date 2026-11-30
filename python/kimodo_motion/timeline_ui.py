@@ -774,12 +774,12 @@ class Panel(QtWidgets.QWidget):
         self.parm_editor_factory = parm_editor_factory or (lambda node: hou.qt.ParmDialog(node, compact=True))
         self.timeline = panel_parts.TimelineArea(Canvas())
         canvas = self.timeline.canvas
-        canvas.frame_requested.connect(lambda frame: hou.setFrame(frame + 1))
+        canvas.frame_requested.connect(lambda frame: self.with_node(motion_node.go_to_frame, frame))
         canvas.edit_requested.connect(self.edit_pose)
         canvas.copy_requested.connect(lambda frame: self.with_node(motion_node.copy_pose, frame))
         canvas.paste_requested.connect(
             lambda ctype, keep_root: self.with_node(
-                motion_node.paste_pose, ctype, motion_node.current_frame(), keep_root
+                motion_node.paste_pose, ctype, motion_node.current_frame(self.node), keep_root
             )
         )
         self.status = panel_parts.StatusWidget()
@@ -839,7 +839,7 @@ class Panel(QtWidgets.QWidget):
         )
         canvas.hint_changed.connect(self.show_hover_hint)
         canvas.play_requested.connect(self.toggle_play)
-        canvas.step_requested.connect(lambda step: hou.setFrame(max(int(round(hou.frame())) + step, 1)))
+        canvas.step_requested.connect(self.step_frame)
         self.reset_button = QtWidgets.QPushButton("Reset Selected")
         self.clear_button = QtWidgets.QPushButton("Clear All Constraints")
         self.reset_button.clicked.connect(self.reset_selected)
@@ -906,7 +906,7 @@ class Panel(QtWidgets.QWidget):
             if changed != canvas.changed:
                 canvas.changed = changed
                 canvas.update()
-            canvas.set_state(d["prompts"], motion_node.current_frame(), d["constraints"])
+            canvas.set_state(d["prompts"], motion_node.current_frame(self.node), d["constraints"])
         except (hou.ObjectWasDeleted, doc.DocError):
             self.node = None
         finally:
@@ -1037,8 +1037,12 @@ class Panel(QtWidgets.QWidget):
             self.status.show_hint(text or motion_node.pose_hint(self.node))
 
     def on_playbar(self, event_type, frame):
-        if event_type == hou.playbarEvent.FrameChanged:
-            self.timeline.canvas.set_frame(int(round(frame)) - 1)
+        if event_type == hou.playbarEvent.FrameChanged and self.node is not None:
+            self.timeline.canvas.set_frame(motion_node.current_frame(self.node))
+
+    def step_frame(self, step):
+        if self.node is not None:
+            motion_node.go_to_frame(self.node, max(motion_node.current_frame(self.node) + step, 0))
 
     def toggle_play(self):
         if hou.isUIAvailable():

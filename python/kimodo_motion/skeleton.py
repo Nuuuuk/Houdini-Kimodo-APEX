@@ -1,5 +1,6 @@
 """kimodo motion to a soma 77 joint kinefx skeleton."""
 
+import functools
 import json
 import os
 
@@ -532,6 +533,11 @@ def write_rest_transform(geo):
 
 
 def rest_positions():
+    return _rest().copy()
+
+
+@functools.lru_cache(maxsize=1)
+def _rest():
     with open(os.path.join(os.path.dirname(__file__), "soma77_rest.json")) as f:
         return np.array(json.load(f))
 

@@ -360,7 +360,7 @@ def _state_class():
                 return
             from kimodo_motion import motion_node
 
-            current = motion_node.current_frame()
+            current = motion_node.current_frame(self.scene_node)
             self._draw_pose(kwargs["draw_handle"], current)
             self._draw_mark(kwargs["draw_handle"], current)
             self._draw_body(kwargs["draw_handle"], current)

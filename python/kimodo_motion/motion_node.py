@@ -16,7 +16,7 @@ import uuid
 import hou
 import numpy as np
 
-from . import body, client, constraints, doc, examples, rig, rootpath, skeleton, timeline
+from . import body, client, constraints, doc, examples, rig, rootpath, skeleton, slots, timeline
 
 
 class _NodeState:
@@ -163,16 +163,33 @@ def get_status(node):
 
 
 # kimodo frame i is shown at houdini frame i + 1
-def current_frame():
+def current_frame(node):
     """kimodo frame of houdini's current frame"""
-    return int(round(hou.frame())) - 1
+    return int(round(hou.time() * doc.FPS))
+
+
+def go_to_frame(node, frame):
+    at = frame / doc.FPS * hou.fps() + 1.0
+    hou.setFrame(round(at) if abs(at - round(at)) < 1e-6 else at)
+
+
+def can_pose():
+    """posing needs 30 fps, a rig key on every scene frame"""
+    return abs(hou.fps() - doc.FPS) < 1e-6
+
+
+def no_posing_text():
+    return (
+        f"Posing needs the scene at 30 fps (it is {hou.fps():g}): Kimodo's frames are a thirtieth of a second "
+        "apart. The output plays at its real speed at any rate."
+    )
 
 
 def pose_hint(node):
     """the hint line: how to start posing, or what the posed frame pins"""
     if not is_editing(node):
         return "To edit pose: hover the viewer and press Enter, or double-click a keyframe marker."
-    frame = current_frame()
+    frame = current_frame(node)
     on_frame = _types(node).get(frame, ())
     types = [t for t in doc.CONSTRAINT_TYPES if t in on_frame]
     finish = "Esc to finish."
@@ -1129,7 +1146,7 @@ class _GenerateJob:
         self.key = client.cache_key(self.request)
         self.folder = None
         self.job_id, self.started, self.canceled, self.proc = None, time.monotonic(), False, None
-        self.warning = "" if abs(hou.fps() - doc.FPS) < 1e-6 else f"Scene is {hou.fps():g} fps, Kimodo is 30 fps. "
+        self.warning = ""
 
     def status(self, text, stage, progress=None, detail=""):
         set_status(self.node, self.warning + text, stage, progress, self.started, detail)
@@ -1340,6 +1357,9 @@ def edit_pose(node):
         return False
     if viewer in editing_viewers(node):
         return True
+    if not can_pose():
+        set_status(node, no_posing_text())
+        return False
     _of(node).ended = False
     try:
         ensure_rig(node)
@@ -1395,6 +1415,10 @@ def _end_posing(node):
 def _on_enter_state(state, kwargs):
     node = kwargs["node"]
     _of(node).ended = False
+    if not can_pose():
+        _of(node).ended = True
+        set_status(node, no_posing_text())
+        return
     if POSE_STATE_PROBLEM or pose_state() == STOCK_STATE:
         why = POSE_STATE_PROBLEM or "the Kimodo pose state could not be registered"
         set_status(node, f"Posing with SideFX's full animate state: {why}.")
@@ -1542,7 +1566,7 @@ def show_pinned_controls(node, viewer):
         return
     shown = _of(node).shown
     everything = rig.pose_controls()
-    pinned = pinned_at(read_doc(node), current_frame())
+    pinned = pinned_at(read_doc(node), current_frame(node))
     pinned = everything if pinned is None else pinned
     state = scu.getAnimateState(viewer)
     if state is None:
@@ -1606,6 +1630,9 @@ def poll(node):
             if viewer.isCurrentTab() and viewer.currentState() == ANIMATE_STATE and viewer.currentNode() == node:
                 viewer.setCurrentState(STOCK_STATE)
     viewers = editing_viewers(node)
+    if viewers and not mine.ended and not can_pose():
+        mine.ended = True
+        set_status(node, no_posing_text())
     if mine.ended:
         for viewer in [v for v in viewers if v.isCurrentTab()]:
             viewer.enterViewState()
@@ -1648,18 +1675,41 @@ def poll(node):
 
 def cook(sop):
     """python sop: the shown sample at the current frame"""
-    frame = hou.frame()
-    motion = shown_motion(sop.parent())
-    if motion is None:
-        skeleton.write_geometry(
-            sop.geometry(),
-            skeleton.rest_positions(),
-            np.tile(np.eye(3).reshape(9), (skeleton.NUM_JOINTS, 1)),
-            names=skeleton.OUTPUT_NAMES,
-        )
-    else:
-        skeleton.build_geometry(sop.geometry(), motion, int(round(frame)) - 1, names=skeleton.OUTPUT_NAMES)
-    skeleton.write_rest_transform(sop.geometry())
+    node, geo = sop.parent(), sop.geometry()
+    positions, world = shown_pose(node, hou.time() * doc.FPS)
+    skeleton.write_geometry(
+        geo, positions, np.swapaxes(world, -1, -2).reshape(skeleton.NUM_JOINTS, 9), names=skeleton.OUTPUT_NAMES
+    )
+    skeleton.write_rest_transform(geo)
+    last = (shown_frames(node) - 1) / doc.FPS
+    geo.addAttrib(hou.attribType.Global, CLIPINFO, {})
+    geo.setGlobalAttribValue(
+        CLIPINFO,
+        {
+            "name": "",
+            "range": hou.Vector2(0.0, last),
+            "rate": float(doc.FPS),
+            "source_range": hou.Vector2(0.0, last),
+            "source_rate": float(doc.FPS),
+        },
+    )
+
+
+CLIPINFO = "clipinfo"
+
+
+def shown_frames(node):
+    motion = shown_motion(node)
+    return motion.num_frames if motion is not None else motion_frames(node)
+
+
+def shown_pose(node, at):
+    """joint positions and world rotations of what the node shows at a frame, whole or not"""
+    motion = shown_motion(node)
+    whole = int(round(at))
+    if motion is None or abs(at - whole) < 1e-4:
+        return _motion_pose(motion, whole)
+    return skeleton.fk(*slots.blend_pose(motion.local_rots, motion.positions[:, 0], at))
 
 
 UNAPPLIED_WARNING = "Edited poses not applied. Press Generate."
@@ -1884,8 +1934,7 @@ def cook_body_mesh(sop):
 def cook_body(sop):
     """python sop: the body on the shown sample"""
     geo, skin = sop.geometry(), _skin()
-    frame = hou.frame()
-    positions, world = _motion_pose(shown_motion(sop.parent()), int(round(frame)) - 1)
+    positions, world = shown_pose(sop.parent(), hou.time() * doc.FPS)
     if skin is None or geo.intrinsicValue("pointcount") != len(skin.vertices):
         return
     vertices, normals = skin.posed(positions, world)
@@ -2013,14 +2062,19 @@ def _composed(node, motion, frame):
     )
 
 
+def _bake_frame(node):
+    """the kimodo frame the rig's bakes are asked for, they go through houdini's frames one by one"""
+    return int(round(hou.frame())) - 1
+
+
 def cook_rig_source(sop):
     """python sop: the motion the rig follows"""
     node = sop.parent()
-    _write_pose(sop.geometry(), *_motion_pose(_rig_motion(node), current_frame()), True)
+    _write_pose(sop.geometry(), *_motion_pose(_rig_motion(node), _bake_frame(node)), True)
 
 
 def cook_pose_source(sop):
     """python sop: the same motion with the stored poses on their frames"""
-    node, frame = sop.parent(), current_frame()
-    motion = _rig_motion(node)
+    node = sop.parent()
+    frame, motion = _bake_frame(node), _rig_motion(node)
     _write_pose(sop.geometry(), *_composed(node, motion, frame), True, _held_turn(node, motion, frame))
