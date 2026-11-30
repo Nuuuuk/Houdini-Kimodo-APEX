@@ -11,6 +11,7 @@ import re
 import shutil
 import tempfile
 import time
+import uuid
 
 import hou
 import numpy as np
@@ -44,6 +45,7 @@ class _NodeState:
         # rig changes not made here (undo, redo, the animate state), None until tracked
         self.foreign = None
         self.rig_motion = None
+        self.result = None
 
 
 _nodes = {}
@@ -284,9 +286,31 @@ def raw_poses(node):
     return _raw_of(node.parm("kimodo_poses").unexpandedString())
 
 
-@functools.lru_cache(maxsize=1)
+class _Stored:
+    """kimodo_poses as last read or written here: its text and what that parses to"""
+
+    text, raw, poses = None, {}, None
+
+
+_kept = _Stored()
+_pose_text, _pose_made = {}, {}
+
+
+def _of_pose(memo, pose, make):
+    """make(pose), made once while pose is the same object"""
+    kept = memo.get(id(pose))
+    if kept is None or kept[0] is not pose:
+        if len(memo) > 4096:
+            memo.clear()
+        kept = memo[id(pose)] = (pose, make(pose))
+    return kept[1]
+
+
 def _raw_of(text):
-    return {int(f): p for f, p in (json.loads(text) if text.strip() else {}).items()}
+    if text != _kept.text:
+        _kept.text, _kept.raw = text, {int(f): p for f, p in (json.loads(text) if text.strip() else {}).items()}
+        _kept.poses = None
+    return _kept.raw
 
 
 UNHEADED = "unheaded"
@@ -309,28 +333,35 @@ def read_poses(node):
     return _poses_of(node.parm("kimodo_poses").unexpandedString())
 
 
-@functools.lru_cache(maxsize=1)
+def _pose_of_raw(p):
+    return constraints.Pose(
+        None if p["rot"] is None else constraints.axis_angle_to_matrix(np.array(p["rot"])),
+        np.array([np.nan if v is None else v for v in p["root"]], dtype=np.float64),
+        None if p.get("root2d") is None else tuple(p["root2d"]),
+        tuple(p["heading"]) if p.get("heading") else None,
+    )
+
+
 def _poses_of(text):
-    return {
-        f: constraints.Pose(
-            None if p["rot"] is None else constraints.axis_angle_to_matrix(np.array(p["rot"])),
-            np.array([np.nan if v is None else v for v in p["root"]], dtype=np.float64),
-            None if p.get("root2d") is None else tuple(p["root2d"]),
-            tuple(p["heading"]) if p.get("heading") else None,
-        )
-        for f, p in _raw_of(text).items()
-    }
+    raw = _raw_of(text)
+    if _kept.poses is None:
+        _kept.poses = {f: _of_pose(_pose_made, p, _pose_of_raw) for f, p in raw.items()}
+    return _kept.poses
 
 
 def write_raw_poses(node, raw, record=False):
     """text that was read is written back unchanged, digit for digit"""
-    text = json.dumps({str(f): raw[f] for f in sorted(raw)}) if raw else ""
+    text = (
+        "{" + ", ".join(f'"{f}": {_of_pose(_pose_text, raw[f], json.dumps)}' for f in sorted(raw)) + "}" if raw else ""
+    )
     if node.parm("kimodo_poses").unexpandedString() != text:
         if record:
             node.parm("kimodo_poses").set(text)
         else:
             with hou.undos.disabler():
                 node.parm("kimodo_poses").set(text)
+    if text != _kept.text:
+        _kept.text, _kept.raw, _kept.poses = text, {f: raw[f] for f in sorted(raw)}, None
 
 
 def constraint_frames(d):
@@ -813,8 +844,16 @@ def pack_sample(local_rots, root_positions):
     return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
+STAMP = "result_stamp"
+
+
 def _result(node):
-    return _result_of(node.parm(RESULT).unexpandedString())
+    stamp, mine = node.evalParm(STAMP), _of(node)
+    if stamp and mine.result is not None and mine.result[0] == stamp:
+        return mine.result[1]
+    result = _result_of(node.parm(RESULT).unexpandedString())
+    mine.result = (stamp, result) if stamp else None
+    return result
 
 
 @functools.lru_cache(maxsize=1)
@@ -832,6 +871,7 @@ def store_result(node, samples, key, applied, sent, poses):
     }
     with hou.undos.disabler():
         node.parm(RESULT).set(json.dumps(result) if samples else "")
+        node.parm(STAMP).set(uuid.uuid4().hex)
     _of(node).rig_motion = None
     set_result_samples(node)
     show_notice(node)
@@ -1778,7 +1818,7 @@ def cook_poses(sop):
     node, geo = sop.parent(), sop.geometry()
     geo.addAttrib(hou.attribType.Point, "Cd", (1.0, 1.0, 1.0))
     geo.addAttrib(hou.attribType.Point, POSE_FRAME, -1)
-    for name in ("kimodo_doc", "kimodo_poses", RESULT, "sample"):
+    for name in ("kimodo_doc", "kimodo_poses", STAMP, "sample"):
         node.evalParm(name)
     if not node.evalParm("show_poses"):
         return

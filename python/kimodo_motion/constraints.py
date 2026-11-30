@@ -99,7 +99,7 @@ def to_kimodo_json(constraints, pose_source):
         root = np.array([p.root_position for p in poses], dtype=np.float64).reshape(len(frames), 3)
         entry = {"type": c["type"], "frame_indices": frames}
         if c["type"] in POSE_TYPES:
-            entry["local_joints_rot"] = np.stack([matrix_to_axis_angle(p.local_rots) for p in poses]).tolist()
+            entry["local_joints_rot"] = np.stack([_axis_angle(p.local_rots) for p in poses]).tolist()
             entry["root_positions"] = root.tolist()
         if c["type"] == "root2d":
             entry["smooth_root_2d"] = [
@@ -111,6 +111,19 @@ def to_kimodo_json(constraints, pose_source):
             entry["smooth_root_2d"] = root[:, [0, 2]].tolist()
         out.append(entry)
     return out
+
+
+_axis_angles = {}
+
+
+def _axis_angle(local_rots):
+    """matrix_to_axis_angle, once per matrices object"""
+    kept = _axis_angles.get(id(local_rots))
+    if kept is None or kept[0] is not local_rots:
+        if len(_axis_angles) > 4096:
+            _axis_angles.clear()
+        kept = _axis_angles[id(local_rots)] = (local_rots, matrix_to_axis_angle(local_rots))
+    return kept[1]
 
 
 def frame_entries(cjson):

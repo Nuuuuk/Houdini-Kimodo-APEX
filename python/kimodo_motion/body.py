@@ -57,12 +57,16 @@ def skin_path(root):
 
 
 _skins = {}
+_found = {}
 
 
 def load(root):
+    if root in _found:
+        return _found[root]
     path = skin_path(root)
     if path is None:
         return None
     if path not in _skins:
         _skins[path] = Skin(path)
+    _found[root] = _skins[path]
     return _skins[path]
