@@ -136,6 +136,8 @@ def set_status(node, text, stage="idle", progress=None, started=None, detail="")
         node.parm("status").set(text)
         if stage == "error":
             node.parm("error").set(text if not detail else f"{text}\n{detail}")
+    if stage == "error":
+        show_notice(node)
     if stage != previous and hou.isUIAvailable():
         severity = hou.severityType.Error if stage == "error" else hou.severityType.Message
         hou.ui.setStatusMessage(f"Kimodo Motion ({node.name()}): {text}", severity)
@@ -192,6 +194,7 @@ def clear_error(node):
     with hou.undos.disabler():
         node.parm("error").set("")
     if had_error:
+        show_notice(node)
         set_status(node, "Error dismissed.")
 
 
@@ -694,11 +697,7 @@ def update_unapplied(node):
     if node.evalParm("unapplied") != unapplied:
         with hou.undos.disabler():
             node.parm("unapplied").set(unapplied)
-        if hou.isUIAvailable():
-            try:
-                node.cook()
-            except hou.OperationFailed:
-                pass
+    show_notice(node)
 
 
 def _redraw_posing(node):
@@ -835,6 +834,7 @@ def store_result(node, samples, key, applied, sent, poses):
         node.parm(RESULT).set(json.dumps(result) if samples else "")
     _of(node).rig_motion = None
     set_result_samples(node)
+    show_notice(node)
 
 
 def stored_bytes(node):
@@ -1381,6 +1381,7 @@ def node_ready(node):
     set_result_samples(node)
     _track(node)
     watch(node)
+    show_notice(node)
 
 
 def watch(node):
@@ -1622,6 +1623,18 @@ def cook(sop):
 
 
 UNAPPLIED_WARNING = "Edited poses not applied. Press Generate."
+
+
+def show_notice(node):
+    """cook the message node so the warning and error are current, nothing after the node cooks"""
+
+    def cook():
+        try:
+            node.node("notice").cook(force=True)
+        except (hou.OperationFailed, hou.ObjectWasDeleted, AttributeError):
+            pass
+
+    when_idle(("notice", node.sessionId()), cook)
 
 
 def cook_notice(sop):
