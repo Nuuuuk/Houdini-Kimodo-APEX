@@ -2117,6 +2117,7 @@ def cook_notice(sop):
 MARKER_RGB, UNAPPLIED_MARKER_RGB = (240, 170, 60), (190, 140, 230)
 SLOT_MARKER_RGB = (156, 164, 178)
 REST_COLOR = (0.33, 0.33, 0.33)
+SLOT_POSE_COLOR = (0.17, 0.175, 0.19)
 MAX_POSES = 40
 RUN_STEP = 10
 CROSS = 0.12
@@ -2318,7 +2319,7 @@ def cook_slot_poses(sop):
         return
     points = np.concatenate(poses).reshape(-1, 3)
     made = geo.createPoints(points.tolist())
-    geo.setPointFloatAttribValues("Cd", [v / 255.0 for v in SLOT_MARKER_RGB] * len(made))
+    geo.setPointFloatAttribValues("Cd", list(SLOT_POSE_COLOR) * len(made))
     joints = skeleton.NUM_JOINTS
     geo.createPolygons(
         [(made[first + a], made[first + b]) for first in range(0, len(made), joints) for a, b in _BONES], False
