@@ -1,6 +1,7 @@
 """the timeline widget and the panel around it."""
 
 import copy
+import math
 
 import hou
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -21,12 +22,16 @@ HINTS = {
     "Left/Right step a frame",
     "slot": "Your own animation, as imported: click to go to a frame · right-click to copy its pose · drag an end "
     "to trim · Import Inputs replaces it",
+    "slot_markers": "Your own animation's poses, one on every frame: click to select one, Shift+click for more, drag "
+    "for a box · Ctrl+C or right-click to copy · they cannot be edited",
     "": "",
 }
 ZOOM_STEP, ZOOM_MIN, ZOOM_MAX = 1.25, 0.3, 8.0
 COPY_KEYS = (QtCore.Qt.Key_C, QtCore.Qt.Key_X, QtCore.Qt.Key_V, QtCore.Qt.Key_A)
 CLIP_RGB = (70, 120, 200)
 SLOT_RGB = (104, 108, 116)
+SLOT_IDS = {"before": "slot:before", "after": "slot:after"}
+SLOT_TRACK = "fullbody"
 PLAYHEAD_RGB = (230, 90, 60)
 OUTLINE = 2.0
 MOVES_KEPT = 50
@@ -53,6 +58,7 @@ class Canvas(panel_parts.FontSized):
     prompt_keep_requested = QtCore.Signal(str, bool)
     slot_trim_requested = QtCore.Signal(str, int, int)
     slot_copy_requested = QtCore.Signal(int)
+    slot_markers_copy_requested = QtCore.Signal(object, object, bool)
     add_at_requested = QtCore.Signal(str, int)
     runs_move_requested = QtCore.Signal(object, int)
     selection_ended = QtCore.Signal()
@@ -86,6 +92,7 @@ class Canvas(panel_parts.FontSized):
         self.origin = 0
         self.tail = 0
         self.keepable = set()
+        self.slot_pictures = {}
         super().__init__()
         self.setMouseTracking(True)
         self.setFocusPolicy(QtCore.Qt.StrongFocus)
@@ -130,8 +137,8 @@ class Canvas(panel_parts.FontSized):
             self.prompts, self.frame, self.total, self.constraints = prompts, frame, total, constraints
             self.update()
         there = {(c["id"], f) for c in self.constraints for f in c["frames"]}
-        if not self.marked <= there:
-            self.marked = self.follow_moves() & there
+        if not all(m in there or self.is_slot_mark(*m) for m in self.marked):
+            self.marked = {m for m in self.follow_moves() if m in there or self.is_slot_mark(*m)}
             self.update()
         self.setMinimumWidth(self.span() * self.m.px_per_frame)
         if self.frame != before:
@@ -230,8 +237,8 @@ class Canvas(panel_parts.FontSized):
             selected = [(c["id"], run) for c, run in self.marked_runs()]
             if event.key() == QtCore.Qt.Key_Delete and selected:
                 self.runs_delete_requested.emit(selected)
-            elif event.key() == QtCore.Qt.Key_C and selected:
-                self.copy_markers(selected)
+            elif event.key() == QtCore.Qt.Key_C and (selected or self.slot_marked()):
+                self.copy_markers(selected, self.slot_marked())
             elif event.key() == QtCore.Qt.Key_X and selected:
                 self.copy_one_pose(selected)
                 self.markers_cut_requested.emit(selected)
@@ -247,13 +254,18 @@ class Canvas(panel_parts.FontSized):
         else:
             super().keyPressEvent(event)
 
-    def copy_one_pose(self, ids):
-        if len(ids) == 1 and len(ids[0][1]) == 1:
+    def copy_one_pose(self, ids, slot_frames=()):
+        if len(ids) == 1 and len(ids[0][1]) == 1 and not slot_frames:
             self.copy_requested.emit(ids[0][1][0])
+        elif not ids and len(slot_frames) == 1:
+            self.slot_copy_requested.emit(slot_frames[0])
 
-    def copy_markers(self, ids):
-        self.copy_one_pose(ids)
-        self.markers_copy_requested.emit(ids, False)
+    def copy_markers(self, ids, slot_frames=()):
+        self.copy_one_pose(ids, slot_frames)
+        if slot_frames:
+            self.slot_markers_copy_requested.emit(ids, list(slot_frames), False)
+        else:
+            self.markers_copy_requested.emit(ids, False)
 
     def markers(self):
         """all constraints but the end waypoints smooth path keeps"""
@@ -323,6 +335,65 @@ class Canvas(panel_parts.FontSized):
             and -self.origin <= self.frame_of(x) < self.total + self.tail
         )
 
+    def slot_id(self, frame):
+        """what a slot marker is selected as"""
+        return SLOT_IDS["before" if frame < 0 else "after"]
+
+    def is_slot_mark(self, cid, frame):
+        side = next((s for s, i in SLOT_IDS.items() if i == cid), None)
+        if side is None or side not in self.slots:
+            return False
+        first, end = self.slot_frames(side)
+        return first <= frame < end
+
+    def slot_marked(self):
+        ids = set(SLOT_IDS.values())
+        return sorted(f for cid, f in self.marked if cid in ids)
+
+    def slot_marker_at(self, pos):
+        """frame of the slot marker under a point, None elsewhere"""
+        if self.row_at(pos) != panel_parts.TRACK_TYPES.index(SLOT_TRACK) + 1 or not self.on_slot(pos.x()):
+            return None
+        return self.frame_of(pos.x())
+
+    def slot_marks_in(self, rect):
+        """{(slot id, frame)} a selection box takes"""
+        y, size = self.track_y(SLOT_TRACK), max(self.m.row_h // 2 - 2, 4)
+        if not self.slots or rect.bottom() < y - size or rect.top() > y + size:
+            return set()
+        lo, hi = self.frame_of(rect.left()), self.frame_of(rect.right())
+        found = set()
+        for side in self.slots:
+            first, end = self.slot_frames(side)
+            found |= {(SLOT_IDS[side], f) for f in range(max(first, lo), min(end - 1, hi) + 1)}
+        return found
+
+    def press_under_slot(self, event, pos):
+        """tracks under a slot take no keys, the slot's own markers only select and copy"""
+        frame = self.slot_marker_at(pos)
+        if event.button() == QtCore.Qt.RightButton and frame is not None:
+            self.slot_marker_menu(event, frame)
+        elif event.button() == QtCore.Qt.LeftButton:
+            self.drag = {
+                "kind": "pick",
+                "frame": frame,
+                "start": pos,
+                "shift": bool(event.modifiers() & QtCore.Qt.ShiftModifier),
+            }
+            self.update()
+
+    def slot_marker_menu(self, event, frame):
+        menu = QtWidgets.QMenu(self)
+        selected = (self.slot_id(frame), frame) in self.marked
+        action = menu.addAction("Copy Selected Poses" if selected else "Copy Pose")
+        if menu.exec(event.globalPosition().toPoint()) is not action:
+            return
+        if selected:
+            self.copy_markers([(c["id"], run) for c, run in self.marked_runs()], self.slot_marked())
+        else:
+            self.slot_copy_requested.emit(frame)
+            self.slot_markers_copy_requested.emit([], [frame], True)
+
     def run_at(self, pos):
         """(constraint, run) under a point, keyframes win over ranges"""
         row = self.row_at(pos)
@@ -378,7 +449,11 @@ class Canvas(panel_parts.FontSized):
         row = self.row_at(pos)
         if abs(pos.x() - self.frame_x(self.frame)) > PLAYHEAD_REACH or row is None or row == -1:
             return False
-        return self.prompt_at(pos)[0] is None if row == 0 else self.run_at(pos)[0] is None
+        return (
+            self.prompt_at(pos)[0] is None
+            if row == 0
+            else self.run_at(pos)[0] is None and self.slot_marker_at(pos) is None
+        )
 
     def mousePressEvent(self, event):
         pos = event.position().toPoint()
@@ -476,7 +551,7 @@ class Canvas(panel_parts.FontSized):
             actions[action] = call
 
         if selected:
-            add("Copy Selected Poses", lambda: self.copy_markers(ids))
+            add("Copy Selected Poses", lambda: self.copy_markers(ids, self.slot_marked()))
         elif c is not None:
             x = event.position().x() / self.scale() - 0.5 - self.origin
             frame = min(run, key=lambda f: abs(f - x))
@@ -518,7 +593,7 @@ class Canvas(panel_parts.FontSized):
 
     def press_track(self, event, pos, ctype):
         if self.on_slot(pos.x()):
-            return
+            return self.press_under_slot(event, pos)
         c, run = self.run_at(pos)
         if event.button() == QtCore.Qt.RightButton:
             self.marker_menu(event, c, run, ctype)
@@ -550,8 +625,10 @@ class Canvas(panel_parts.FontSized):
             self.set_hint(f"Range: frames {lo + 1 + self.origin} to {hi + 1 + self.origin}")
         elif drag["kind"] == "box":
             drag["end"] = pos
-            self.marked = drag["base"] | self.runs_in(QtCore.QRectF(QtCore.QRect(drag["start"], pos).normalized()))
-            self.set_hint(f"Select: {len(self.marked_runs())} marker{'' if len(self.marked_runs()) == 1 else 's'}")
+            box = QtCore.QRectF(QtCore.QRect(drag["start"], pos).normalized())
+            self.marked = drag["base"] | self.runs_in(box) | self.slot_marks_in(box)
+            count = len(self.marked_runs()) + len(self.slot_marked())
+            self.set_hint(f"Select: {count} marker{'' if count == 1 else 's'}")
         else:
             if not drag["moved"] and abs(pos.x() - drag["x"]) > 3:
                 drag["moved"] = True
@@ -578,7 +655,7 @@ class Canvas(panel_parts.FontSized):
         drag = self.drag
         if (
             drag is not None
-            and drag["kind"] == "key"
+            and drag["kind"] in ("key", "pick")
             and (pos - drag["start"]).manhattanLength() >= QtWidgets.QApplication.startDragDistance()
         ):
             drag.update(kind="box", base=set(self.marked) if drag["shift"] else set())
@@ -599,8 +676,11 @@ class Canvas(panel_parts.FontSized):
             side, end = self.slot_at(pos) if row == 0 and self.prompt_at(pos)[0] is None else (None, "")
             self.setCursor(QtCore.Qt.SizeHorCursor if edge or end or self.on_playhead(pos) else QtCore.Qt.ArrowCursor)
             under = row is not None and row >= 1 and self.on_slot(pos.x())
+            own = under and self.slot_marker_at(pos) is not None
             self.set_hint(
-                "slot"
+                "slot_markers"
+                if own
+                else "slot"
                 if side or under
                 else "prompts"
                 if row == 0
@@ -637,6 +717,15 @@ class Canvas(panel_parts.FontSized):
             self.prompt_add_requested.emit()
         elif drag["kind"] == "box":
             pass
+        elif drag["kind"] == "pick":
+            mark = None if drag["frame"] is None else (self.slot_id(drag["frame"]), drag["frame"])
+            if mark is None:
+                self.marked = self.marked if drag["shift"] else set()
+            elif drag["shift"]:
+                self.marked = self.marked ^ {mark}
+            else:
+                self.marked = {mark}
+                self.frame_requested.emit(drag["frame"])
         elif drag["kind"] == "key" or (drag["kind"] == "range" and drag["first"] == drag["last"]):
             self.marked = set()
             self.add_at_requested.emit(drag["type"], drag["frame"] if drag["kind"] == "key" else drag["first"])
@@ -746,6 +835,7 @@ class Canvas(panel_parts.FontSized):
         for side in slots.SIDES:
             if side in self.slots:
                 self.paint_slot(p, look, side)
+                self.paint_slot_markers(p, side, event.rect())
         for pr in prompts:
             self.paint_prompt(p, look, pr)
         waypoints = sorted(f for c in self.constraints if c["type"] == "root2d" for f in c["frames"])
@@ -824,7 +914,11 @@ class Canvas(panel_parts.FontSized):
             x0, self.m.ruler_h + self.m.row_h, x1 - x0, self.height() - self.m.ruler_h - self.m.row_h
         )
         p.fillRect(tracks, QtGui.QColor(0, 0, 0, 70))
-        p.fillRect(tracks, QtGui.QBrush(QtGui.QColor(255, 255, 255, 26), QtCore.Qt.BDiagPattern))
+        rows = panel_parts.TRACK_TYPES.index(SLOT_TRACK) + 1
+        p.fillRect(
+            tracks.adjusted(0, rows * self.m.row_h, 0, 0),
+            QtGui.QBrush(QtGui.QColor(255, 255, 255, 26), QtCore.Qt.BDiagPattern),
+        )
         rect = QtCore.QRectF(self.slot_rect(side, drag["trim"] if drag else None)).adjusted(0.5, 0.5, -0.5, -0.5)
         if rect.width() < 1:
             return
@@ -855,6 +949,79 @@ class Canvas(panel_parts.FontSized):
         p.setPen(QtGui.QColor(255, 255, 255))
         text = slots.LABELS[side] + (f": {slot['name']}" if slot.get("name") else "")
         p.drawText(inner, QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, fm.elidedText(text, QtCore.Qt.ElideRight, inner.width()))
+
+    def paint_slot_markers(self, p, side, exposed):
+        """a marker on every frame the slot has, only the ones in view get painted"""
+        drag = (
+            self.drag if self.drag is not None and self.drag["kind"] == "trim" and self.drag["side"] == side else None
+        )
+        first, end = self.slot_frames(side, drag["trim"] if drag else None)
+        scale, y, size = self.scale(), self.track_y(SLOT_TRACK), max(self.m.row_h // 2 - 2, 4)
+        lo, hi = max(first, self.frame_of(exposed.left() - size)), min(end - 1, self.frame_of(exposed.right() + size))
+        if hi < lo:
+            return
+        chosen = frozenset(f for cid, f in self.marked if cid == SLOT_IDS[side] and lo <= f <= hi)
+        ratio, pad = self.devicePixelRatioF(), math.ceil(size + outline_width()) + 1
+        shows = (lo, hi, scale, y, size, chosen, ratio, pad)
+        kept = self.slot_pictures.get(side)
+        if kept is None or kept[0] != shows:
+            x = math.floor(self.frame_x(lo)) - pad
+            width = math.ceil(self.frame_x(hi)) + pad - x
+            picture = QtGui.QPixmap(math.ceil(width * ratio), math.ceil(2 * pad * ratio))
+            picture.setDevicePixelRatio(ratio)
+            picture.fill(QtCore.Qt.transparent)
+            painter = QtGui.QPainter(picture)
+            painter.setRenderHint(QtGui.QPainter.Antialiasing)
+            painter.translate(-x, pad - y)
+            self.draw_slot_markers(painter, lo, hi, chosen, y, size, scale)
+            painter.end()
+            kept = self.slot_pictures[side] = (shows, picture, x, y - pad)
+        p.drawPixmap(kept[2], kept[3], kept[1])
+
+    def draw_slot_markers(self, p, lo, hi, chosen, y, size, scale):
+        """slot markers lo to hi, one toothed band where the diamonds would overlap"""
+        stretches, start = [], lo
+        if chosen:
+            for frame in range(lo + 1, hi + 1):
+                if (frame in chosen) != (start in chosen):
+                    stretches.append((start, frame - 1, start in chosen))
+                    start = frame
+        stretches.append((start, hi, start in chosen))
+        p.setBrush(QtGui.QColor(*motion_node.SLOT_MARKER_RGB))
+        pens = {
+            False: QtGui.QPen(QtGui.QColor(0, 0, 0, 130), 1.0),
+            True: QtGui.QPen(QtGui.QColor(255, 255, 255), outline_width()),
+        }
+        for selected in (False, True):
+            p.setPen(pens[selected])
+            for a, b, is_selected in stretches:
+                if is_selected != selected:
+                    continue
+                if scale >= 2 * size:
+                    for frame in range(a, b + 1):
+                        p.drawPolygon(self.markers_outline(frame, frame, y, size, scale))
+                else:
+                    p.drawPolygon(self.markers_outline(a, b, y, size, scale))
+
+    def markers_outline(self, a, b, y, size, scale):
+        """outline of the diamonds of frames a to b as one shape"""
+        dip = min(scale / 2.0, size)
+        if scale < 2.0:
+            top = [(self.frame_x(a), y - size), (self.frame_x(b), y - size)] if b > a else [(self.frame_x(a), y - size)]
+        else:
+            top = []
+            for frame in range(a, b + 1):
+                x = self.frame_x(frame)
+                top.append((x, y - size))
+                if frame < b:
+                    top.append((x + scale / 2.0, y - size + dip))
+        points = (
+            [(self.frame_x(a) - size, y)]
+            + top
+            + [(self.frame_x(b) + size, y)]
+            + [(x, 2 * y - above) for x, above in reversed(top)]
+        )
+        return QtGui.QPolygonF([QtCore.QPointF(x, v) for x, v in points])
 
     def paint_prompt(self, p, look, pr):
         rect = QtCore.QRectF(self.prompt_rect(pr)).adjusted(0.5, 0.5, -0.5, -0.5)
@@ -1005,6 +1172,9 @@ class Panel(QtWidgets.QWidget):
             lambda side, start, end: self.edit(timeline_edit.trim_slot, side, start, end)
         )
         canvas.slot_copy_requested.connect(lambda frame: self.with_node(motion_node.copy_slot_pose, frame))
+        canvas.slot_markers_copy_requested.connect(
+            lambda runs, frames, quiet: self.edit(timeline_edit.copy_runs, runs, quiet, frames)
+        )
         canvas.add_at_requested.connect(lambda ctype, frame: self.with_node(motion_node.add_constraint, ctype, frame))
         canvas.runs_move_requested.connect(self.move_runs)
         canvas.selection_ended.connect(self.refresh)

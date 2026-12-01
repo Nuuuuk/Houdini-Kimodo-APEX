@@ -805,17 +805,26 @@ def copy_pose(node, frame):
 
 def copy_slot_pose(node, frame):
     """copy a slot frame's pose for paste_pose, as the rig would hold it"""
+    found = slot_frame_pose(node, frame)
+    if found is None:
+        set_status(node, outside_text(node, frame))
+        return False
+    local, root, side = found
+    ensure_rig(node)
+    flush(node)
+    _copied.update(keys=_keys_of_pose(node, local, root), frame=frame, number=frame_number(node, frame))
+    set_status(node, f"Pose of frame {frame_number(node, frame)}, in {slots.LABELS[side]}, copied.")
+    return True
+
+
+def slot_frame_pose(node, frame):
+    """(local rots, hips, side) of a slot frame as imported, None outside the slots"""
     side = slot_at(node, frame)
     motion = slot_motion(node, side) if side else None
     if motion is None:
-        set_status(node, outside_text(node, frame))
-        return False
+        return None
     i = frame + len(motion[0]) if side == "before" else frame - motion_frames(node)
-    ensure_rig(node)
-    flush(node)
-    _copied.update(keys=_keys_of_pose(node, motion[0][i], motion[1][i]), frame=frame, number=frame_number(node, frame))
-    set_status(node, f"Pose of frame {frame_number(node, frame)}, in {slots.LABELS[side]}, copied.")
-    return True
+    return motion[0][i], motion[1][i], side
 
 
 def _keys_of_pose(node, local, root):
@@ -2106,6 +2115,7 @@ def cook_notice(sop):
 
 
 MARKER_RGB, UNAPPLIED_MARKER_RGB = (240, 170, 60), (190, 140, 230)
+SLOT_MARKER_RGB = (156, 164, 178)
 REST_COLOR = (0.33, 0.33, 0.33)
 MAX_POSES = 40
 RUN_STEP = 10
@@ -2269,6 +2279,68 @@ def cook_poses(sop):
         geo.createPolygons([tuple(made[i] for i in line) for line in lines], False)
 
 
+def slot_pose_indices(count):
+    """which of a slot's frames get their pose drawn"""
+    keep = [i for i in range(count) if i % RUN_STEP == 0 or i == count - 1]
+    while len(keep) > MAX_POSES:
+        keep = keep[::2]
+    return keep
+
+
+_slot_poses_kept = {}
+
+
+def _slot_poses(node):
+    """{side: (indices, joint positions)} of the slot poses the viewer draws"""
+    text = node.parm(SLOTS).unexpandedString()
+    if text not in _slot_poses_kept:
+        found = {}
+        for side in slots.SIDES:
+            motion = slot_motion(node, side)
+            if motion is not None and len(motion[0]):
+                picked = slot_pose_indices(len(motion[0]))
+                found[side] = (picked, skeleton.motion_from_rotations(motion[0][picked], motion[1][picked]).positions)
+        if len(_slot_poses_kept) >= 8:
+            _slot_poses_kept.pop(next(iter(_slot_poses_kept)))
+        _slot_poses_kept[text] = found
+    return _slot_poses_kept[text]
+
+
+def cook_slot_poses(sop):
+    """python sop: the slots' poses for the guide"""
+    node, geo = sop.parent(), sop.geometry()
+    geo.addAttrib(hou.attribType.Point, "Cd", (1.0, 1.0, 1.0))
+    node.evalParm(SLOTS)
+    if not node.evalParm("show_poses"):
+        return
+    poses = [positions for _, positions in _slot_poses(node).values()]
+    if not poses:
+        return
+    points = np.concatenate(poses).reshape(-1, 3)
+    made = geo.createPoints(points.tolist())
+    geo.setPointFloatAttribValues("Cd", [v / 255.0 for v in SLOT_MARKER_RGB] * len(made))
+    joints = skeleton.NUM_JOINTS
+    geo.createPolygons(
+        [(made[first + a], made[first + b]) for first in range(0, len(made), joints) for a, b in _BONES], False
+    )
+
+
+def slot_labels(node):
+    """[(text, position, frame, color)], one label per slot at its first pose"""
+    found = []
+    for side, (picked, positions) in _slot_poses(node).items():
+        frame = -timeline_start(node) if side == "before" else motion_frames(node)
+        found.append(
+            (
+                f"{slots.LABELS[side]} @ {frame_number(node, frame + picked[0])}",
+                tuple(float(v) for v in positions[0][0]),
+                frame + picked[0],
+                tuple(v / 255.0 for v in SLOT_MARKER_RGB),
+            )
+        )
+    return found
+
+
 NO_BODY = "The installed Kimodo has no SOMA body (skin_standard.npz); no body is shown."
 
 
@@ -2333,7 +2405,7 @@ def constraint_label(node, frame):
     return " + ".join(TYPE_LABELS[t] for t in doc.CONSTRAINT_TYPES if t in types) + f" @ {frame_number(node, frame)}"
 
 
-@_once_per(lambda node: (*_shown_sign(node), node.evalParm("show_poses")))
+@_once_per(lambda node: (*_shown_sign(node), node.evalParm("show_poses"), node.parm(SLOTS).unexpandedString()))
 def pose_labels(node):
     found = []
     if not node.evalParm("show_poses"):
@@ -2352,7 +2424,7 @@ def pose_labels(node):
         first, place = path[0]
         if types[first] == {"root2d"}:
             found.append((constraint_label(node, first), place, first if len(path) == 1 else -1, color(first)))
-    return found
+    return found + slot_labels(node)
 
 
 def cook_rest(sop):

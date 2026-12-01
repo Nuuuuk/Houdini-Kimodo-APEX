@@ -5,7 +5,7 @@ import json
 
 import hou
 
-from . import doc, motion_node, rootpath, slots, timeline
+from . import constraints, doc, motion_node, rootpath, slots, timeline
 
 
 def current_doc(node):
@@ -293,7 +293,7 @@ def delete_runs(node, runs, verb="delete"):
 _copied_markers = []
 
 
-def copy_runs(node, runs, quiet=False):
+def copy_runs(node, runs, quiet=False, slot_frames=()):
     """quiet leaves the status alone"""
     motion_node.settle(node)
     d, raw = current_doc(node), motion_node.raw_poses(node)
@@ -302,9 +302,11 @@ def copy_runs(node, runs, quiet=False):
         for cid, run in runs
         if any(c["id"] == cid for c in d["constraints"])
     ]
-    if not found:
+    own = [(f, motion_node.slot_frame_pose(node, f)) for f in sorted(slot_frames)]
+    own = [(f, pose) for f, pose in own if pose is not None]
+    if not found and not own:
         return 0
-    first = min(run[0] for _, run in found)
+    first = min([run[0] for _, run in found] + [f for f, _ in own])
     _copied_markers[:] = [
         {
             "type": c["type"],
@@ -314,11 +316,20 @@ def copy_runs(node, runs, quiet=False):
         }
         for c, run in found
     ]
+    _copied_markers.extend(
+        {
+            "type": "fullbody",
+            "heading": False,
+            "frames": [f - first],
+            "poses": [motion_node.raw_pose(constraints.Pose(local, root))],
+        }
+        for f, (local, root, _) in own
+    )
     if not quiet:
         motion_node.set_status(
-            node, f"{motion_node.plural(len(found), 'marker')} copied. Ctrl+V pastes at the current frame."
+            node, f"{motion_node.plural(len(found) + len(own), 'marker')} copied. Ctrl+V pastes at the current frame."
         )
-    return len(found)
+    return len(found) + len(own)
 
 
 def cut_runs(node, runs):
