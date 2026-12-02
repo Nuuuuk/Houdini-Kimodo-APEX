@@ -1640,8 +1640,13 @@ def _on_enter_state(state, kwargs):
 INTERRUPTED = "The generation that ran when this scene was saved did not finish. Press Generate."
 
 
+# an asset can't hold a default shape, so the type gets it when its first node shows up
+NODE_SHAPE = "cloud"
+
+
 def node_ready(node):
     """OnCreated / OnLoaded"""
+    node.type().setDefaultShape(NODE_SHAPE)
     if node.evalParm("busy") and _of(node).running is None:
         set_busy(node, False)
         with hou.undos.disabler():
