@@ -440,8 +440,37 @@ def constraints_json(node, d, keyframes=False, kept=False):
             b.local_rots, np.array([s.root_position[0], b.root_position[1], s.root_position[2]]), None, s.heading
         )
 
-    cjson = constraints.to_kimodo_json(cons, pose)
+    cjson = _as_sent(node, constraints.to_kimodo_json(cons, pose), stored)
     return rootpath.apply(cjson) if node.evalParm("smooth_root_path") and not keyframes else cjson
+
+
+_sent_frames, _pins_same = {}, {}
+
+
+def _as_sent(node, cjson, stored):
+    """the constraints json where a key that pins what it pinned at the last generate sends what it sent then"""
+    result = _result(node)
+    if not result["samples"]:
+        return cjson
+    sent = _of_pose(_sent_frames, result["sent"], constraints.frame_entries)
+    for entry in cjson:
+        ctype = entry["type"]
+        keys = [k for k in entry if k not in ("type", "frame_indices")]
+        for i, frame in enumerate(entry["frame_indices"]) if ctype != "fullbody" else ():
+            was = sent.get((ctype, frame))
+            now = {k: entry[k][i] for k in keys}
+            if was is None or now == was:
+                continue
+            pose, key = stored.get(frame), (node.sessionId(), ctype, frame)
+            kept = _pins_same.get(key)
+            if pose is None or ctype == "root2d" or kept is None or kept[0] is not pose or kept[1] is not was:
+                if len(_pins_same) > 4096:
+                    _pins_same.clear()
+                kept = _pins_same[key] = (pose, was, constraints.pins_the_same(ctype, now, was))
+            if kept[2]:
+                for k in keys:
+                    entry[k][i] = was[k]
+    return cjson
 
 
 def constraints_key(cjson):
@@ -728,16 +757,73 @@ def write_constraints(node, d, raw, label, renew=(), settled=(), also=None):
     update_unapplied(node)
 
 
-def edit_constraints(node, before, after, mapping, label, poses=None):
+def _shown(node, frame, pose, types):
+    """the pose shown on a frame: the result with what the frame's constraints pin from its stored pose"""
+    if pose is None or not types:
+        return base_pose(node, frame)
+    stored = _of_pose(_pose_made, pose, _pose_of_raw)
+    if "fullbody" in types and stored.local_rots is not None:
+        return stored
+    local, root = _frame_pose(shown_motion(node), frame)
+    positions, world = skeleton.composed_pose(
+        local, root, stored.local_rots, stored.root_position, stored.root_2d, types, held_heading(node, frame, stored)
+    )
+    return constraints.Pose(skeleton.local_rotations(world), positions[0], stored.root_2d)
+
+
+def _joined(node, frame, pose, types, came, came_types, headed):
+    """a frame's stored pose after markers from another frame land on it with their own part"""
+    shown, src = _shown(node, frame, pose, types), _of_pose(_pose_made, came, _pose_of_raw)
+    local, root = np.array(shown.local_rots, dtype=np.float64), np.array(shown.root_position, dtype=np.float64)
+    root_2d = shown.root_2d
+    x, z = (src.root_position[0], src.root_position[2]) if src.root_2d is None else src.root_2d
+    if "root2d" in came_types and not (np.isnan(x) or np.isnan(z)):
+        at = (root[0], root[2]) if root_2d is None else root_2d
+        root[0], root[2] = root[0] + x - at[0], root[2] + z - at[1]
+        root_2d = None if root_2d is None else (float(x), float(z))
+        if headed and (src.local_rots is not None or src.heading is not None):
+            local[0] = skeleton.facing(local[0], constraints.heading_of(src))
+        own = {skeleton.TIPS[t] for t in types if t in skeleton.TIPS} if "fullbody" not in types else set()
+        if own:
+            local = skeleton.local_rotations(skeleton.with_tips(local, root, shown.local_rots, shown.root_position, own)[1])
+    tips = {skeleton.TIPS[t] for t in came_types if t in skeleton.TIPS}
+    if tips and src.local_rots is not None:
+        local = skeleton.local_rotations(skeleton.with_tips(local, root, src.local_rots, src.root_position, tips)[1])
+    return raw_pose(constraints.Pose(local, root, root_2d))
+
+
+def edit_constraints(node, before, after, moved, label, pasted=None):
     timeline.keep_path_ends(after, bool(node.evalParm("smooth_root_path")))
     was, now = types_at(before), types_at(after)
     old = raw_poses(node)
-    raw = {f: p for f, p in old.items() if f in now}
-    raw.update({new: old[f] for f, new in mapping.items() if f in old})
-    raw.update(poses or {})
-    fresh = [f for f in now if f not in raw]
-    for f in fresh:
-        raw[f] = raw_pose(base_pose(node, f))
+    by_id = {c["id"]: c for c in after["constraints"]}
+    left, landed = {}, {}
+    for cid, frames in moved.items():
+        for source, frame in frames.items():
+            left.setdefault(source, set()).add(by_id[cid]["type"])
+    arrived = [(cid, {new: old.get(f) for f, new in frames.items()}) for cid, frames in moved.items()]
+    for cid, poses in arrived + list((pasted or {}).items()):
+        for frame, pose in poses.items():
+            if pose is not None:
+                entry = landed.setdefault(frame, [set(), pose, False])
+                entry[0].add(by_id[cid]["type"])
+                entry[2] = entry[2] or (by_id[cid]["type"] == "root2d" and bool(by_id[cid].get("heading")))
+    raw, fresh = {}, []
+    for f in now:
+        held = was.get(f, set()) - left.get(f, set())
+        if f in landed:
+            came_types, came, headed = landed[f]
+            stay = held - came_types
+            if "fullbody" in came_types or not stay or f not in old:
+                raw[f] = came
+            else:
+                raw[f] = _joined(node, f, old[f], stay, came, came_types, headed)
+        elif f in old and held:
+            raw[f] = old[f] if now[f] <= held or "fullbody" in held else raw_pose(_shown(node, f, old[f], held))
+        else:
+            raw[f] = raw_pose(base_pose(node, f))
+            if f not in old:
+                fresh.append(f)
     renew = [
         f
         for f in sorted(set(was) | set(now))
@@ -773,20 +859,20 @@ def add_constraint(node, ctype, frame):
         return None
     settle(node)
     d = read_doc(node)
-    before = taken(types_at(d).get(frame, ()))
+    there = types_at(d).get(frame, set())
     cid = timeline.add_keyframe(d, ctype, frame)
     if cid is None:
         return None
     raw = dict(raw_poses(node))
-    had = frame in raw
-    if not had:
-        raw[frame] = raw_pose(base_pose(node, frame))
+    had = raw.get(frame)
+    if had is None or (ctype not in there and "fullbody" not in there):
+        raw[frame] = raw_pose(_shown(node, frame, had, there))
     write_constraints(
         node,
         d,
         raw,
         f"add {TYPE_LABELS[ctype]} keyframe at frame {frame_number(node, frame)}",
-        [frame] if had and taken(types_at(d)[frame]) != before else [],
+        [frame] if had is not None and (raw[frame] is not had or taken(types_at(d)[frame]) != taken(there)) else [],
         settled=[frame],
     )
     set_status(node, f"{TYPE_LABELS[ctype]} keyframe added at frame {frame_number(node, frame)}.")
@@ -1070,7 +1156,14 @@ def can_reset(node):
 
 def generated_pose(node, frame):
     """a constraint frame's pose from the last generate"""
-    return _result(node)["poses"].get(str(frame)) or raw_pose(base_pose(node, frame))
+    result = _result(node)
+    was = result["poses"].get(str(frame))
+    if was is None:
+        return raw_pose(base_pose(node, frame))
+    then = {ctype for ctype, f in _of_pose(_sent_frames, result["sent"], constraints.frame_entries) if f == frame}
+    if not then or "fullbody" in then or _types(node).get(frame, set()) <= then:
+        return was
+    return raw_pose(_shown(node, frame, was, then))
 
 
 def changed_frames(node):

@@ -4,7 +4,7 @@ from collections import namedtuple
 
 import numpy as np
 
-from .skeleton import JOINT_NAMES, NUM_JOINTS, fk
+from .skeleton import JOINT_NAMES, NUM_JOINTS, TIPS, fk
 
 Pose = namedtuple("Pose", "local_rots root_position root_2d heading", defaults=(None, None))
 _RIGHT_HIP, _LEFT_HIP = JOINT_NAMES.index("RightLeg"), JOINT_NAMES.index("LeftLeg")
@@ -176,6 +176,32 @@ def frame_entries(cjson):
         for i, frame in enumerate(entry["frame_indices"]):
             out[(entry["type"], frame)] = {k: v[i] for k, v in entry.items() if k not in ("type", "frame_indices")}
     return out
+
+
+def pins_the_same(ctype, a, b, position_tol=1e-4, angle_tol=1e-3):
+    """do two json frames pin the same for a constraint of this type"""
+    if a == b:
+        return True
+    if set(a) != set(b) or ctype not in TIPS and ctype != "root2d":
+        return False
+    if np.abs(np.subtract(a["smooth_root_2d"], b["smooth_root_2d"])).max() > position_tol:
+        return False
+
+    def turn(h, k):
+        return abs(float(np.arctan2(h[1] * k[0] - h[0] * k[1], h[0] * k[0] + h[1] * k[1])))
+
+    if ctype == "root2d":
+        return "global_root_heading" not in a or turn(a["global_root_heading"], b["global_root_heading"]) <= angle_tol
+    poses = [Pose(axis_angle_to_matrix(np.array(e["local_joints_rot"])), np.array(e["root_positions"])) for e in (a, b)]
+    if np.abs(poses[0].root_position - poses[1].root_position).max() > position_tol:
+        return False
+    (pa, wa), (pb, wb) = (fk(p.local_rots, p.root_position) for p in poses)
+    tip = JOINT_NAMES.index(TIPS[ctype])
+    if np.abs(pa[tip] - pb[tip]).max() > position_tol:
+        return False
+    if np.arccos(np.clip((np.trace(wa[tip].T @ wb[tip]) - 1.0) / 2.0, -1.0, 1.0)) > angle_tol:
+        return False
+    return turn(heading_of(poses[0]), heading_of(poses[1])) <= angle_tol
 
 
 def from_kimodo_json(data):

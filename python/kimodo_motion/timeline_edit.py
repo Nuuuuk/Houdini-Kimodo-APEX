@@ -183,13 +183,16 @@ def move_runs(node, runs, delta):
     if not moved:
         motion_node.set_status(node, "Not moved: " + ("it is" if len(runs) == 1 else "they are") + " at the end of the motion.")
         return {}
-    mapping = {}
+    mapping, whole = {}, set()
     for cid, frames in moved.items():
         mapping.update(frames)
-        next(c for c in after["constraints"] if c["id"] == cid).pop("auto", None)
+        c = next(c for c in after["constraints"] if c["id"] == cid)
+        c.pop("auto", None)
+        if c["type"] == "fullbody":
+            whole |= set(frames.values())
     landed = {f for frames in moved.values() for f in frames.values()}
     staying = {f for c in after["constraints"] for f in c["frames"] if c["id"] not in moved or f not in landed}
-    replaced = sorted(landed & staying)
+    replaced = sorted(landed & staying & whole)
     if len(runs) == 1:
         c = next(c for c in after["constraints"] if c["id"] == runs[0][0])
         where = _span_text(node, sorted(mapping.values()))
@@ -200,7 +203,7 @@ def move_runs(node, runs, delta):
     else:
         label = f"move {len(runs)} markers by {delta:+d} frames"
         text = f"{len(runs)} markers moved by {delta:+d} frames."
-    motion_node.edit_constraints(node, before, after, mapping, label)
+    motion_node.edit_constraints(node, before, after, moved, label)
     motion_node.set_status(node, text + _replaced_text(node, same_type, replaced))
     return moved
 
@@ -345,7 +348,7 @@ def paste_runs(node, frame):
     before = current_doc(node)
     after = copy.deepcopy(before)
     total = doc.total_frames(after)
-    poses, pasted, dropped, replaced = {}, [], 0, []
+    poses, pasted, dropped, replaced, whole = {}, [], 0, [], set()
     for m in _copied_markers:
         keep = [(frame + off, pose) for off, pose in zip(m["frames"], m["poses"]) if 0 <= frame + off < total]
         dropped += len(m["frames"]) - len(keep)
@@ -362,8 +365,10 @@ def paste_runs(node, frame):
         if m["heading"]:
             entry["heading"] = True
         after["constraints"].append(entry)
-        poses.update(keep)
+        poses[entry["id"]] = dict(keep)
         pasted.append((entry["id"], targets))
+        if m["type"] == "fullbody":
+            whole |= set(targets)
     if not pasted:
         motion_node.set_status(
             node,
@@ -383,7 +388,7 @@ def paste_runs(node, frame):
     kept = {f for c in after["constraints"] if c["id"] not in ids for f in c["frames"]}
     text = (
         f"{motion_node.plural(len(pasted), 'marker')} pasted at frame {motion_node.frame_number(node, frame)}."
-        + _replaced_text(node, replaced, landed & kept)
+        + _replaced_text(node, replaced, landed & kept & whole)
     )
     text = " ".join(t for t in (text, motion_node.limit_note(node)) if t)
     if dropped:
@@ -400,10 +405,10 @@ def set_heading(node, runs, on):
     frames = sorted({f for _, run in runs for f in run})
     if not frames:
         return False
-    raw = dict(motion_node.raw_poses(node))
+    raw, types = dict(motion_node.raw_poses(node)), motion_node.types_at(d)
     for f in frames:
         pose = raw.get(f)
-        if pose is None:
+        if pose is None or types[f] - {"root2d"}:
             continue
         if on:
             raw[f] = {**pose, motion_node.UNHEADED: {k: v for k, v in pose.items() if k != motion_node.UNHEADED}}
