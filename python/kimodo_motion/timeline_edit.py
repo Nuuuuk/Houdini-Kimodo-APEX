@@ -5,7 +5,7 @@ import json
 
 import hou
 
-from . import doc, motion_node, rootpath, timeline
+from . import constraints, doc, motion_node, rootpath, slots, timeline
 
 
 def current_doc(node):
@@ -23,7 +23,7 @@ def _dropped_text(dropped):
     return f" {motion_node.plural(len(dropped), 'constraint frame')} beyond the end removed."
 
 
-def _write_prompts(node, d, label, selected=None):
+def _write_prompts(node, d, label, selected=None, moved=None):
     """write a doc whose clips changed, and which one is selected"""
     prompts, total = d["prompts"], doc.total_frames(d)
     ids = [p["id"] for p in prompts]
@@ -34,6 +34,8 @@ def _write_prompts(node, d, label, selected=None):
     index = ids.index(selected)
     timeline.keep_path_ends(d, bool(node.evalParm("smooth_root_path")))
     used, old = set(motion_node.constraint_frames(d)), motion_node.raw_poses(node)
+    if moved:
+        old = {moved.get(f, f): p for f, p in old.items() if f in moved or f not in moved.values()}
     raw = {f: p for f, p in old.items() if f in used}
     raw.update({f: motion_node.raw_pose(motion_node.base_pose(node, f)) for f in used if f not in raw})
 
@@ -47,7 +49,7 @@ def _write_prompts(node, d, label, selected=None):
 def add_prompt(node):
     motion_node.settle(node)
     d = current_doc(node)
-    pid = timeline.add_prompt(d)
+    pid = timeline.add_prompt(d, taken=motion_node.clip_spans(node))
     _write_prompts(node, d, "add prompt", selected=pid)
     motion_node.set_status(node, f"Prompt added. The motion is now {_seconds(doc.total_frames(d))}.")
     return pid
@@ -69,9 +71,41 @@ def set_prompt_text(node, pid, text):
     motion_node.set_status(node, "Prompt changed.")
 
 
+def _clip_number(d, pid):
+    return next(i for i, p in enumerate(d["prompts"], 1) if p["id"] == pid)
+
+
+def set_kept(node, pid, on):
+    """don't generate on a clip, only for one that has a motion of its length"""
+    motion_node.settle(node)
+    d = current_doc(node)
+    prompt = next(p for p in d["prompts"] if p["id"] == pid)
+    number = _clip_number(d, pid)
+    if on and not motion_node.can_keep(node, prompt):
+        motion_node.set_status(node, f"Clip {number} has no motion to keep yet. Generate it first.")
+        return False
+    if not timeline.set_kept(d, pid, on):
+        return False
+    _write_prompts(node, d, f"keep clip {number}" if on else f"generate clip {number} again")
+    motion_node.set_status(
+        node,
+        f"Clip {number} keeps its motion: Generate leaves it alone, and the clips next to it join it."
+        if on
+        else f"Clip {number} is generated again with the next Generate.",
+    )
+    return True
+
+
 def resize_prompt(node, pid, frames):
     motion_node.settle(node)
     d = current_doc(node)
+    if next(p for p in d["prompts"] if p["id"] == pid).get(timeline.KEPT):
+        motion_node.set_status(
+            node,
+            f"Clip {_clip_number(d, pid)} keeps its motion, and so its length. Right-click it and "
+            "turn Don't Generate off to change it.",
+        )
+        return
     dropped = timeline.resize_prompt(d, pid, frames)
     _write_prompts(node, d, "resize prompt")
     length = next(p["end_frame"] - p["start_frame"] for p in d["prompts"] if p["id"] == pid)
@@ -86,35 +120,56 @@ def delete_prompt(node, pid):
     if len(d["prompts"]) < 2:
         motion_node.set_status(node, "The last prompt cannot be deleted.")
         return
-    dropped = timeline.delete_prompt(d, pid)
-    _write_prompts(node, d, "delete prompt")
-    motion_node.set_status(node, f"Prompt deleted. The motion is now {_seconds(doc.total_frames(d))}." + _dropped_text(dropped))
+    removed, moved = timeline.delete_prompt(d, pid)
+    _write_prompts(node, d, "delete prompt", moved=moved)
+    gone = f" with its {motion_node.plural(len(removed), 'constraint frame')}" if removed else ""
+    motion_node.set_status(node, f"Prompt deleted{gone}. The motion is now {_seconds(doc.total_frames(d))}.")
 
 
-def _span_text(frames):
-    return f"frame {frames[0] + 1}" if len(frames) == 1 else f"frames {frames[0] + 1} to {frames[-1] + 1}"
+def trim_slot(node, side, start, end):
+    """trim a slot from either end, one undo step"""
+    found = motion_node.slots_of(node)
+    if side not in found:
+        return False
+    old = list(found[side]["trim"])
+    if slots.set_trim(found, side, start, end) == old:
+        return False
+    motion_node.settle(node)
+    label = slots.LABELS[side]
+    motion_node.write_slots(node, found, label=f"trim {label}")
+    shown, frames = slots.length(found, side), found[side]["frames"]
+    motion_node.set_status(
+        node,
+        f"{label} is {_seconds(shown)}: {shown} of its {motion_node.plural(frames, 'frame')}. Press Generate to "
+        "join the clips to it.",
+    )
+    return True
 
 
-def _frames_text(frames):
-    if len(frames) == 1:
-        return f"frame {frames[0] + 1}"
-    if len(frames) > 6:
-        return f"{len(frames)} frames ({frames[0] + 1} to {frames[-1] + 1})"
-    return f"frames {', '.join(str(f + 1) for f in frames)}"
+def _span_text(node, frames):
+    n = [motion_node.frame_number(node, f) for f in (frames[0], frames[-1])]
+    return f"frame {n[0]}" if len(frames) == 1 else f"frames {n[0]} to {n[1]}"
 
 
-def _replaced_text(same_type=(), poses=()):
+def _frames_text(node, frames):
+    n = [motion_node.frame_number(node, f) for f in frames]
+    if len(n) == 1:
+        return f"frame {n[0]}"
+    if len(n) > 6:
+        return f"{len(n)} frames ({n[0]} to {n[-1]})"
+    return f"frames {', '.join(str(f) for f in n)}"
+
+
+def _replaced_text(node, same_type=(), poses=()):
     """what an edit replaced where its markers landed"""
     text = ""
     if same_type:
         what = " and ".join(motion_node.TYPE_LABELS[t] for t in sorted({t for t, _ in same_type}))
         frames = sorted({f for _, f in same_type})
-        text += (
-            f" It replaced the {what} {'constraint' if len(frames) == 1 else 'constraints'} on {_frames_text(frames)}."
-        )
+        text += f" It replaced the {what} {'constraint' if len(frames) == 1 else 'constraints'} on {_frames_text(node, frames)}."
     if poses:
         frames = sorted(poses)
-        text += f" Its pose replaced the one already on {_frames_text(frames)}."
+        text += f" Its pose replaced the one already on {_frames_text(node, frames)}."
     return text
 
 
@@ -128,16 +183,19 @@ def move_runs(node, runs, delta):
     if not moved:
         motion_node.set_status(node, "Not moved: " + ("it is" if len(runs) == 1 else "they are") + " at the end of the motion.")
         return {}
-    mapping = {}
+    mapping, whole = {}, set()
     for cid, frames in moved.items():
         mapping.update(frames)
-        next(c for c in after["constraints"] if c["id"] == cid).pop("auto", None)
+        c = next(c for c in after["constraints"] if c["id"] == cid)
+        c.pop("auto", None)
+        if c["type"] == "fullbody":
+            whole |= set(frames.values())
     landed = {f for frames in moved.values() for f in frames.values()}
     staying = {f for c in after["constraints"] for f in c["frames"] if c["id"] not in moved or f not in landed}
-    replaced = sorted(landed & staying)
+    replaced = sorted(landed & staying & whole)
     if len(runs) == 1:
         c = next(c for c in after["constraints"] if c["id"] == runs[0][0])
-        where = _span_text(sorted(mapping.values()))
+        where = _span_text(node, sorted(mapping.values()))
         label, text = (
             f"move {motion_node.TYPE_LABELS[c['type']]} constraint to {where}",
             f"{motion_node.TYPE_LABELS[c['type']]} constraint moved to {where}.",
@@ -145,8 +203,8 @@ def move_runs(node, runs, delta):
     else:
         label = f"move {len(runs)} markers by {delta:+d} frames"
         text = f"{len(runs)} markers moved by {delta:+d} frames."
-    motion_node.edit_constraints(node, before, after, mapping, label)
-    motion_node.set_status(node, text + _replaced_text(same_type, replaced))
+    motion_node.edit_constraints(node, before, after, moved, label)
+    motion_node.set_status(node, text + _replaced_text(node, same_type, replaced))
     return moved
 
 
@@ -163,7 +221,7 @@ def reset_runs(node, runs):
         raw[f] = motion_node.generated_pose(node, f)
     if len(runs) == 1:
         c = next(c for c in d["constraints"] if c["id"] == runs[0][0])
-        what = f"{motion_node.TYPE_LABELS[c['type']]} constraint on {_span_text(frames)}"
+        what = f"{motion_node.TYPE_LABELS[c['type']]} constraint on {_span_text(node, frames)}"
     else:
         what = f"{len(runs)} markers"
     motion_node.write_constraints(node, d, raw, f"reset {what}", frames, settled=frames)
@@ -199,9 +257,9 @@ def add_range(node, ctype, first, last):
     cid = timeline.add_range(after, ctype, first, last)
     frames = next(c["frames"] for c in after["constraints"] if c["id"] == cid)
     motion_node.edit_constraints(
-        node, before, after, {}, f"add {motion_node.TYPE_LABELS[ctype]} range on {_span_text(frames)}"
+        node, before, after, {}, f"add {motion_node.TYPE_LABELS[ctype]} range on {_span_text(node, frames)}"
     )
-    motion_node.set_status(node, f"{motion_node.TYPE_LABELS[ctype]} range added on {_span_text(frames)}.")
+    motion_node.set_status(node, f"{motion_node.TYPE_LABELS[ctype]} range added on {_span_text(node, frames)}.")
     return cid
 
 
@@ -212,9 +270,9 @@ def delete_run(node, cid, run):
     ctype = next(c["type"] for c in after["constraints"] if c["id"] == cid)
     timeline.delete_run(after, cid, list(run))
     motion_node.edit_constraints(
-        node, before, after, {}, f"delete {motion_node.TYPE_LABELS[ctype]} constraint on {_span_text(list(run))}"
+        node, before, after, {}, f"delete {motion_node.TYPE_LABELS[ctype]} constraint on {_span_text(node, list(run))}"
     )
-    motion_node.set_status(node, f"{motion_node.TYPE_LABELS[ctype]} constraint on {_span_text(list(run))} deleted.")
+    motion_node.set_status(node, f"{motion_node.TYPE_LABELS[ctype]} constraint on {_span_text(node, list(run))} deleted.")
 
 
 def delete_runs(node, runs, verb="delete"):
@@ -238,7 +296,7 @@ def delete_runs(node, runs, verb="delete"):
 _copied_markers = []
 
 
-def copy_runs(node, runs, quiet=False):
+def copy_runs(node, runs, quiet=False, slot_frames=()):
     """quiet leaves the status alone"""
     motion_node.settle(node)
     d, raw = current_doc(node), motion_node.raw_poses(node)
@@ -247,9 +305,11 @@ def copy_runs(node, runs, quiet=False):
         for cid, run in runs
         if any(c["id"] == cid for c in d["constraints"])
     ]
-    if not found:
+    own = [(f, motion_node.slot_frame_pose(node, f)) for f in sorted(slot_frames)]
+    own = [(f, pose) for f, pose in own if pose is not None]
+    if not found and not own:
         return 0
-    first = min(run[0] for _, run in found)
+    first = min([run[0] for _, run in found] + [f for f, _ in own])
     _copied_markers[:] = [
         {
             "type": c["type"],
@@ -259,11 +319,20 @@ def copy_runs(node, runs, quiet=False):
         }
         for c, run in found
     ]
+    _copied_markers.extend(
+        {
+            "type": "fullbody",
+            "heading": False,
+            "frames": [f - first],
+            "poses": [motion_node.raw_pose(constraints.Pose(local, root))],
+        }
+        for f, (local, root, _) in own
+    )
     if not quiet:
         motion_node.set_status(
-            node, f"{motion_node.plural(len(found), 'marker')} copied. Ctrl+V pastes at the current frame."
+            node, f"{motion_node.plural(len(found) + len(own), 'marker')} copied. Ctrl+V pastes at the current frame."
         )
-    return len(found)
+    return len(found) + len(own)
 
 
 def cut_runs(node, runs):
@@ -279,7 +348,7 @@ def paste_runs(node, frame):
     before = current_doc(node)
     after = copy.deepcopy(before)
     total = doc.total_frames(after)
-    poses, pasted, dropped, replaced = {}, [], 0, []
+    poses, pasted, dropped, replaced, whole = {}, [], 0, [], set()
     for m in _copied_markers:
         keep = [(frame + off, pose) for off, pose in zip(m["frames"], m["poses"]) if 0 <= frame + off < total]
         dropped += len(m["frames"]) - len(keep)
@@ -296,20 +365,32 @@ def paste_runs(node, frame):
         if m["heading"]:
             entry["heading"] = True
         after["constraints"].append(entry)
-        poses.update(keep)
+        poses[entry["id"]] = dict(keep)
         pasted.append((entry["id"], targets))
+        if m["type"] == "fullbody":
+            whole |= set(targets)
     if not pasted:
-        motion_node.set_status(node, f"Not pasted: frame {frame + 1} would put every copied marker past the end of the motion.")
+        motion_node.set_status(
+            node,
+            f"Not pasted: frame {motion_node.frame_number(node, frame)} would put every copied marker past the end of the motion.",
+        )
         return []
     motion_node.edit_constraints(
-        node, before, after, {}, f"paste {motion_node.plural(len(pasted), 'marker')} at frame {frame + 1}", poses
+        node,
+        before,
+        after,
+        {},
+        f"paste {motion_node.plural(len(pasted), 'marker')} at frame {motion_node.frame_number(node, frame)}",
+        poses,
     )
     ids = {cid for cid, _ in pasted}
     landed = {f for _, frames in pasted for f in frames}
     kept = {f for c in after["constraints"] if c["id"] not in ids for f in c["frames"]}
-    text = f"{motion_node.plural(len(pasted), 'marker')} pasted at frame {frame + 1}." + _replaced_text(
-        replaced, landed & kept
+    text = (
+        f"{motion_node.plural(len(pasted), 'marker')} pasted at frame {motion_node.frame_number(node, frame)}."
+        + _replaced_text(node, replaced, landed & kept & whole)
     )
+    text = " ".join(t for t in (text, motion_node.limit_note(node)) if t)
     if dropped:
         text += f" {motion_node.plural(dropped, 'frame')} past the end of the motion dropped."
     motion_node.set_status(node, text)
@@ -324,10 +405,10 @@ def set_heading(node, runs, on):
     frames = sorted({f for _, run in runs for f in run})
     if not frames:
         return False
-    raw = dict(motion_node.raw_poses(node))
+    raw, types = dict(motion_node.raw_poses(node)), motion_node.types_at(d)
     for f in frames:
         pose = raw.get(f)
-        if pose is None:
+        if pose is None or types[f] - {"root2d"}:
             continue
         if on:
             raw[f] = {**pose, motion_node.UNHEADED: {k: v for k, v in pose.items() if k != motion_node.UNHEADED}}
@@ -358,12 +439,12 @@ def change_runs(node, runs, ctype):
     new = motion_node.TYPE_LABELS[ctype]
     if len(changing) == 1:
         old = motion_node.TYPE_LABELS[next(c for c in before["constraints"] if c["id"] == changing[0][0])["type"]]
-        where = _span_text(changing[0][1])
+        where = _span_text(node, changing[0][1])
         label, text = f"change {old} constraint on {where} to {new}", f"{old} constraint on {where} changed to {new}."
     else:
         label, text = f"change {len(changing)} markers to {new}", f"{len(changing)} markers changed to {new}."
     motion_node.edit_constraints(node, before, after, {}, label)
-    motion_node.set_status(node, text + _replaced_text([(ctype, f) for f in replaced]))
+    motion_node.set_status(node, text + _replaced_text(node, [(ctype, f) for f in replaced]))
     return True
 
 

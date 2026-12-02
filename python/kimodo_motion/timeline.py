@@ -1,6 +1,6 @@
 """timeline edits on the doc. pure functions, no hou."""
 
-from . import doc
+from . import doc, slots
 
 NEW_PROMPT_TEXT = "A person walks forward."
 NEW_PROMPT_FRAMES = 5 * doc.FPS
@@ -22,8 +22,8 @@ def run_at(constraint, frame):
     return next((r for r in runs(constraint["frames"]) if r[0] <= frame <= r[-1]), None)
 
 
-def _new_id(d, key, prefix):
-    used = {x["id"] for x in d[key]}
+def _new_id(d, key, prefix, taken=()):
+    used = {x["id"] for x in d[key]} | set(taken)
     return next(f"{prefix}{n}" for n in range(1, len(used) + 2) if f"{prefix}{n}" not in used)
 
 
@@ -58,9 +58,9 @@ def _lengths(d):
     return [p["end_frame"] - p["start_frame"] for p in d["prompts"]]
 
 
-def add_prompt(d, text=NEW_PROMPT_TEXT, frames=NEW_PROMPT_FRAMES):
+def add_prompt(d, text=NEW_PROMPT_TEXT, frames=NEW_PROMPT_FRAMES, taken=()):
     start = doc.total_frames(d)
-    pid = _new_id(d, "prompts", "p")
+    pid = _new_id(d, "prompts", "p", taken)
     d["prompts"].append({"id": pid, "text": text, "start_frame": start, "end_frame": start + frames})
     return pid
 
@@ -78,11 +78,40 @@ def resize_prompt(d, pid, frames):
     return _layout(d, lengths)
 
 
+KEPT = slots.KEPT
+
+
+def set_kept(d, pid, on):
+    prompt = _find(d, "prompts", pid)
+    if bool(prompt.get(KEPT)) == bool(on):
+        return False
+    if on:
+        prompt[KEPT] = True
+    else:
+        del prompt[KEPT]
+    return True
+
+
+def kept_frames(d):
+    return [(p["start_frame"], p["end_frame"]) for p in d["prompts"] if p.get(KEPT)]
+
+
 def delete_prompt(d, pid):
     if len(d["prompts"]) < 2:
         raise ValueError("the last prompt cannot be deleted")
-    d["prompts"] = [p for p in d["prompts"] if p["id"] != _find(d, "prompts", pid)["id"]]
-    return _layout(d, _lengths(d))
+    gone = _find(d, "prompts", pid)
+    start, end = gone["start_frame"], gone["end_frame"]
+    d["prompts"] = [p for p in d["prompts"] if p["id"] != gone["id"]]
+    removed, moved, kept = [], {}, []
+    for c in d["constraints"]:
+        removed += [(c["type"], f) for f in c["frames"] if start <= f < end]
+        moved.update({f: f - (end - start) for f in c["frames"] if f >= end})
+        c["frames"] = [moved.get(f, f) for f in c["frames"] if not start <= f < end]
+        if c["frames"]:
+            kept.append(c)
+    d["constraints"] = kept
+    removed += _layout(d, _lengths(d))
+    return removed, moved
 
 
 def _taken(d, ctype, skip=(), markers=False):

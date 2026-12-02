@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <pythonPanelDocument>
-  <interface name="kimodo::motion" label="Kimodo Motion" icon="SOP_kinefx-rigpose" showNetworkNavigationBar="false" help_url="">
+  <interface name="kimodo::motion" label="Kimodo Motion" icon="SOP_kinefx-motionclipblend" showNetworkNavigationBar="false" help_url="">
     <script><![CDATA[from kimodo_motion import timeline_ui as kimodo_panel
 
 ui = None

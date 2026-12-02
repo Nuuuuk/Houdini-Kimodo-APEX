@@ -4,7 +4,7 @@ from collections import namedtuple
 
 import numpy as np
 
-from .skeleton import JOINT_NAMES, NUM_JOINTS, fk
+from .skeleton import JOINT_NAMES, NUM_JOINTS, TIPS, fk
 
 Pose = namedtuple("Pose", "local_rots root_position root_2d heading", defaults=(None, None))
 _RIGHT_HIP, _LEFT_HIP = JOINT_NAMES.index("RightLeg"), JOINT_NAMES.index("LeftLeg")
@@ -99,7 +99,7 @@ def to_kimodo_json(constraints, pose_source):
         root = np.array([p.root_position for p in poses], dtype=np.float64).reshape(len(frames), 3)
         entry = {"type": c["type"], "frame_indices": frames}
         if c["type"] in POSE_TYPES:
-            entry["local_joints_rot"] = np.stack([matrix_to_axis_angle(p.local_rots) for p in poses]).tolist()
+            entry["local_joints_rot"] = np.stack([_axis_angle(p.local_rots) for p in poses]).tolist()
             entry["root_positions"] = root.tolist()
         if c["type"] == "root2d":
             entry["smooth_root_2d"] = [
@@ -113,6 +113,62 @@ def to_kimodo_json(constraints, pose_source):
     return out
 
 
+def window(cjson, start, end, shift=0):
+    """a json list cut to start..end and shifted, an entry left without a frame is dropped"""
+    out = []
+    for entry in cjson:
+        keep = [i for i, frame in enumerate(entry["frame_indices"]) if start <= frame < end]
+        if keep:
+            out.append(
+                {
+                    k: (
+                        v
+                        if k == "type"
+                        else [x + shift for x in (v[i] for i in keep)]
+                        if k == "frame_indices"
+                        else [v[i] for i in keep]
+                    )
+                    for k, v in entry.items()
+                }
+            )
+    return out
+
+
+JOIN_TYPES = ("fullbody", "left-hand", "right-hand", "left-foot", "right-foot")
+
+
+def pose_entry(poses, first=0):
+    """json entries pinning consecutive frames from first: what a run shares with a fixed neighbor"""
+    frames = list(range(first, first + len(poses)))
+    by_frame = dict(zip(frames, poses))
+    return to_kimodo_json([{"type": t, "frames": frames} for t in JOIN_TYPES], lambda frame: Pose(*by_frame[frame]))
+
+
+def translated(cjson, x, z):
+    out = []
+    for entry in cjson:
+        entry = dict(entry)
+        if "root_positions" in entry:
+            entry["root_positions"] = [[p[0] + x, p[1], p[2] + z] for p in entry["root_positions"]]
+        if "smooth_root_2d" in entry:
+            entry["smooth_root_2d"] = [[p[0] + x, p[1] + z] for p in entry["smooth_root_2d"]]
+        out.append(entry)
+    return out
+
+
+_axis_angles = {}
+
+
+def _axis_angle(local_rots):
+    """matrix_to_axis_angle, once per matrices object"""
+    kept = _axis_angles.get(id(local_rots))
+    if kept is None or kept[0] is not local_rots:
+        if len(_axis_angles) > 4096:
+            _axis_angles.clear()
+        kept = _axis_angles[id(local_rots)] = (local_rots, matrix_to_axis_angle(local_rots))
+    return kept[1]
+
+
 def frame_entries(cjson):
     """{(type, frame): what the json sends for it}"""
     out = {}
@@ -120,6 +176,32 @@ def frame_entries(cjson):
         for i, frame in enumerate(entry["frame_indices"]):
             out[(entry["type"], frame)] = {k: v[i] for k, v in entry.items() if k not in ("type", "frame_indices")}
     return out
+
+
+def pins_the_same(ctype, a, b, position_tol=1e-4, angle_tol=1e-3):
+    """do two json frames pin the same for a constraint of this type"""
+    if a == b:
+        return True
+    if set(a) != set(b) or ctype not in TIPS and ctype != "root2d":
+        return False
+    if np.abs(np.subtract(a["smooth_root_2d"], b["smooth_root_2d"])).max() > position_tol:
+        return False
+
+    def turn(h, k):
+        return abs(float(np.arctan2(h[1] * k[0] - h[0] * k[1], h[0] * k[0] + h[1] * k[1])))
+
+    if ctype == "root2d":
+        return "global_root_heading" not in a or turn(a["global_root_heading"], b["global_root_heading"]) <= angle_tol
+    poses = [Pose(axis_angle_to_matrix(np.array(e["local_joints_rot"])), np.array(e["root_positions"])) for e in (a, b)]
+    if np.abs(poses[0].root_position - poses[1].root_position).max() > position_tol:
+        return False
+    (pa, wa), (pb, wb) = (fk(p.local_rots, p.root_position) for p in poses)
+    tip = JOINT_NAMES.index(TIPS[ctype])
+    if np.abs(pa[tip] - pb[tip]).max() > position_tol:
+        return False
+    if np.arccos(np.clip((np.trace(wa[tip].T @ wb[tip]) - 1.0) / 2.0, -1.0, 1.0)) > angle_tol:
+        return False
+    return turn(heading_of(poses[0]), heading_of(poses[1])) <= angle_tol
 
 
 def from_kimodo_json(data):
