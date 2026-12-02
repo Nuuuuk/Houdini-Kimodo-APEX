@@ -1989,7 +1989,7 @@ def cook(sop):
     geo.setGlobalAttribValue(
         CLIPINFO,
         {
-            "name": "",
+            "name": node.name(),
             "range": hou.Vector2(0.0, (frames - 1) / fps),
             "rate": float(fps),
             "source_range": hou.Vector2(0.0, (frames - 1) / doc.FPS),
