@@ -305,7 +305,12 @@ def pinned_pose(base_local, stored_local, stored_root, tips):
     """base pose with only what hand and foot constraints pin from the stored pose"""
     local = np.array(base_local, dtype=np.float64)
     local[0] = with_heading(local[0], stored_local[0])
-    positions, world = fk(local, stored_root)
+    return with_tips(local, stored_root, stored_local, stored_root, tips)
+
+
+def with_tips(local, root, stored_local, stored_root, tips):
+    """a pose with just the hands and feet in tips where a stored pose has them in the world"""
+    positions, world = fk(local, root)
     stored_positions, stored_world = fk(stored_local, stored_root)
     rest = rest_positions()
     moved = set()
@@ -322,6 +327,13 @@ def pinned_pose(base_local, stored_local, stored_root, tips):
         if JOINT_NAMES[tip] in tips:
             solve_limb(world, positions, upper, mid, tip)
     return positions, world
+
+
+def local_rotations(world):
+    world = np.asarray(world, dtype=np.float64)
+    local = world.copy()
+    local[1:] = np.einsum("jba,jbc->jac", world[np.array(PARENTS[1:])], world[1:])
+    return local
 
 
 def rotation_between(a, b):

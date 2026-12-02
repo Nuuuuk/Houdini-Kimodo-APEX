@@ -193,13 +193,7 @@ def _seconds(frames):
     return f"{frames / doc.FPS:.1f} s"
 
 
-CONFIRM = (
-    "Import the animations wired into this node?\n\nBefore and After are replaced with copies of the inputs "
-    "as they are now. The Kimodo clips and their keyframes stay, and move with the Before slot's length."
-)
-
-
-def import_inputs(node, confirm=True):
+def import_inputs(node):
     """copy what's wired in into the slots as one undo step, returns whether it was done"""
     sources, old = wired(node), motion_node.slots_of(node)
     if not sources and not old:
@@ -208,11 +202,6 @@ def import_inputs(node, confirm=True):
     if motion_node.is_generating(node):
         motion_node.set_status(node, "Not imported: a generation is running. Wait for it, or cancel it.")
         return False
-    if confirm and hou.isUIAvailable():
-        if hou.ui.displayMessage(
-            CONFIRM, buttons=("Import", "Cancel"), default_choice=0, close_choice=1, title="Import Inputs"
-        ):
-            return False
     motion_node.settle(node)
     found, motions, notes = {}, {}, []
     try:
