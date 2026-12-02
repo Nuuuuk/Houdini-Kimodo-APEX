@@ -13,6 +13,7 @@ LABEL_BOX_COLOR = (0.0, 0.0, 0.0, 0.55)
 BOX_PAD = (9, 4)
 BODY_KEY = "B"
 UNPINNED_KEY = "U"
+PLAYBACK_KEY = "Shift+P"
 NEEDED_METHODS = (
     "onDraw",
     "onDrawInterrupt",
@@ -28,6 +29,7 @@ NEEDED_METHODS = (
     "onMouseEvent",
     "_frameSelectedControls",
     "getControlSelectors",
+    "_transientShowControlDrawables",
     "writeToSopNode",
     "runSceneCallbacks",
     "_showControlsCmd",
@@ -52,6 +54,8 @@ NEEDED_ATTRIBUTES = (
             "scene_callbacks",
             "control_selection",
             "sel_handlers",
+            "hide_ctrls_during_playback",
+            "is_playing_back",
         ),
     ),
     ("apex.scene_2", "SceneOutputDrawable", ("img_drawable",)),
@@ -164,6 +168,13 @@ def _state_class():
                 ),
                 ("labels", "Hide Pose Labels", "Show Pose Labels", self.hotkeys.toggle_labels, self.show_labels),
                 ("body", "Hide Body", "Show Body", self.hotkeys.toggle_body, self.show_body),
+                (
+                    "playback",
+                    "Hide Controls During Playback",
+                    "Show Controls During Playback",
+                    self.hotkeys.toggle_hide_on_playback,
+                    not self.hide_ctrls_during_playback,
+                ),
             )
             self.scene_viewer.hudInfo(
                 template={
@@ -435,6 +446,13 @@ def _state_class():
             except Exception:
                 pass
 
+        def _toggle_hide_on_playback(self):
+            self.hide_ctrls_during_playback = not self.hide_ctrls_during_playback
+            if self.is_playing_back:
+                self._transientShowControlDrawables(not self.hide_ctrls_during_playback, during_playback=True)
+                self.scene_viewer.curViewport().draw()
+            self.updateHUD()
+
         def _close_panels(self):
             for panel in (self.hud_parameter_panel, self.hud_channel_panel):
                 if panel is not None:
@@ -515,6 +533,9 @@ def _state_class():
             if hou.hotkeys.isKeyMatch(key, self.hotkeys.toggle_unpinned):
                 self._toggle_unpinned()
                 return True
+            if hou.hotkeys.isKeyMatch(key, self.hotkeys.toggle_hide_on_playback):
+                self._toggle_hide_on_playback()
+                return True
             for name, symbol in (("show_labels", self.hotkeys.toggle_labels), ("show_body", self.hotkeys.toggle_body)):
                 if hou.hotkeys.isKeyMatch(key, symbol):
                     setattr(self, name, not getattr(self, name))
@@ -591,6 +612,15 @@ def createViewerStateTemplate():
         BODY_KEY,
         "Show or Hide Body",
         "Show or hide the SOMA body on the pose the rig shows",
+        category,
+    )
+    hotkeys.toggle_hide_on_playback = su.defineHotkey(
+        hotkeys.definitions(),
+        STATE_NAME,
+        "toggle_hide_on_playback",
+        PLAYBACK_KEY,
+        "Show or Hide Controls During Playback",
+        "Show or hide the controls while the scene plays",
         category,
     )
     template.bindFactory(lambda state_name, scene_viewer: State(state_name, scene_viewer, hotkeys))
