@@ -26,9 +26,11 @@ Uninstall.bat unlinks it and deletes the folder if you say so.
 
 Kimodo Motion is in SOPs. Load one in Example for a quick start.
 
-Type a prompt, set the duration, press Generate. The first one starts the service and loads the models (about 30 s), after that it's a few seconds. The result lives in the node and saves with the hip. Kimodo is 30 fps.
+Type a prompt, set the duration, press Generate. The first one starts the service and loads the models (about 30 s), after that it's a few seconds. The result lives in the node and saves with the hip.
 
-The output always has the rest pose in `rest_transform`, and its joints have Mixamo's names, so Biped Setup takes it without remapping.
+Kimodo is 30 fps and a frame of its motion is a frame of the scene, so set the scene to 30 fps. At another rate everything still works, but the motion just plays slower or faster.
+
+The output always has the rest pose in `rest_transform`, and KineFX's `clipinfo`, and its joints have Mixamo's names, so Biped Setup can take it automatically.
 
 ![](media/pipeline.webp)
 Biped Setup with the Mixamo preset straight on the output, then Biped Retarget onto Otto and APEX Animation from Skeleton (left), or onto Electra and Bone Deform (right).
@@ -41,16 +43,19 @@ Typical loop: generate, tweak the key poses right on the generated motion, they 
 
 Clips on top, one track per constraint type under them.
 
-- click the empty space after the last clip to add one. double-click edits its text, drag its right edge for the length (2-10 s), right-click deletes
+- click or drag the ruler for the frame, wheel pans, Shift+wheel zooms
+- click the empty space after the last clip to add one. double-click edits its text, drag its right edge for the length (2-10 s), right-click, Delete: deletes the clip with all its constraints
+- right-click, Don't Generate: the clip keeps its motion, Generate leaves it alone
 - Prompt and Duration in the panel edit the selected clip
 - click a track: a keyframe there, with the pose shown on that frame.
 - Ctrl+drag: a range. (untested)
 - drag a key to move it. landing on a key of the same type replaces it
+- a key moved or pasted onto a frame that has another key brings only its own part
 - double-click a key to jump there and edit it
 - click, Shift+click and box select as usual, dragging a selected key moves the whole selection
 - with the timeline focused: Delete, Ctrl+C/X/V (paste at the current frame), Ctrl+A, Space plays, Left/Right step
-- click or drag the ruler for the frame, wheel pans, Shift+wheel zooms
 - orange keys match the shown result, light purple ones changed since it was generated
+- Kimodo works best with less than 20 keys of one type in a clip
 
 Right-click a key:
 
@@ -73,6 +78,7 @@ Enter in the viewer poses the node, Esc leaves. It's the APEX animate state minu
 - blue (left) and red (right) boxes: hand and foot IK targets, the ones at elbows and knees aim the limb
 - fingers: Kimodo itself has no fingers, its model is 30 joints. Every generated hand comes out in the same relaxed pose; finger poses don't steer the generation
 - U hides/shows the controls the frame doesn't pin, I the pose labels, B the body
+- while the scene plays the controls are hidden, as in the animate state. Shift+P shows them
 - a key's pose is drawn in its marker's color, orange, light purple once it differs from the shown result. the limbs that go to Kimodo take that color, the gray-white ones aren't sent
 
 ### Constraint types
@@ -87,9 +93,27 @@ The motion starts at the origin facing +Z. Put a heading on frame 1 to start it 
 
 Every key's pose stays drawn in the viewer in its marker's color. The body is display only, the output stays the skeleton.
 
+### Before and After
+
+![](media/before_after.webp)
+
+The node has two inputs, Before and After, for your own animations. Wire an animated KineFX skeleton into either, press Import Inputs, and it sits on the timeline as a gray clip: Before first, After last, the Kimodo clips between them. Generate makes the clips start on Before's last frames and end on After's first.
+
+- any biped KineFX skeleton, not an APEX rig. inside the node it goes through Biped Setup Auto mapping and Biped Retarget onto SOMA. another Kimodo Motion node's output is taken as it is
+- length and rate come from the animation's `clipinfo`. if it has none, set Length and Rate to Set Here and give the frame range and fps. other rates are brought to 30
+- it stays where it is in the world. put a Transform before the input to place it
+- the node works on its copy. when an input changes upstream, press Import Inputs again
+- on the timeline: drag an end to trim it, right-click copies that frame's pose. Before and After can't be deleted or regenerated, except for trimming
+- the Full-Body track under Before and After clips has a gray marker on every frame, and the viewer draws the poses in a dim gray. They are uneditable. Select and copy them like other keys, pasted on a clip each one is a Full-Body key
+- the output is Before, the clips, After, still SOMA77 with Mixamo's names. it changes only on Generate or Import Inputs
+
 ### Parameters
 
 ![](media/panel_parameters.webp)
+
+Inputs, only while something is wired in
+
+- Import Inputs, and Length and Rate for each input, see Before and After
 
 Examples
 
