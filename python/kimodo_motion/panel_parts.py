@@ -294,8 +294,12 @@ class ClipFields(QtWidgets.QWidget):
     def clip(self):
         if self.node is None:
             return None
-        d = motion_node.read_doc(self.node)
-        return d["prompts"][motion_node.selected_prompt(self.node, d)] if d["prompts"] else None
+        try:
+            d = motion_node.read_doc(self.node)
+            return d["prompts"][motion_node.selected_prompt(self.node, d)] if d["prompts"] else None
+        except hou.ObjectWasDeleted:
+            self.node = None
+            return None
 
     def refresh(self, node):
         """show the selected clip unless a field is being typed in or dragged"""
