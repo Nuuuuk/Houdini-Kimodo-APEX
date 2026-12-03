@@ -6,6 +6,8 @@ Describe an action in natural language, pose constraints on APEX, and [NVIDIA Ki
 
 https://github.com/user-attachments/assets/691082c0-71c8-4e01-b300-6400d4d23555
 
+Assets from Mixamo.
+
 ## Requirements
 
 - Tested on Windows 11, Houdini 22.0.466
@@ -100,6 +102,7 @@ Every key's pose stays drawn in the viewer in its marker's color. The body is di
 ![](media/before_after.webp)
 
 ![](media/before_after_result.webp)
+Assets from Mixamo.
 
 The node has two inputs, Before and After, for your own animations. Wire an animated KineFX skeleton into either, press Import Inputs, and it sits on the timeline as a gray clip: Before first, After last, the Kimodo clips between them. Generate makes the clips start on Before's last frames and end on After's first.
 
