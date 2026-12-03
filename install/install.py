@@ -74,6 +74,7 @@ TOOL_ENTRIES = (
     "README.md",
     "LICENSE",
     "NOTICE",
+    "OPcustomize",
     "docs",
     "install",
     "kimodo_motion.json",
@@ -499,8 +500,8 @@ def main():
     write_pointer(houdini_prefs(hython))
 
     check = (
-        "import hou, json; t = hou.sopNodeTypeCategory().nodeTypes().get('kimodo_motion'); "
-        "print(json.dumps([hou.getenv('KIMODO_MOTION'), t is not None]))"
+        "import hou, json; t = any('kimodo_motion' in n.split('::') for n in hou.sopNodeTypeCategory().nodeTypes()); "
+        "print(json.dumps([hou.getenv('KIMODO_MOTION'), t]))"
     )
     kimodo_motion, has_sop = json.loads(run_hython(hython, check))
     ok = kimodo_motion is not None and os.path.normcase(os.path.abspath(kimodo_motion)) == os.path.normcase(

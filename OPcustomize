@@ -1,0 +1,2 @@
+# Scenes saved before the asset had an author namespace and a version hold nodes of type kimodo_motion.
+opalias -q Sop Lei::kimodo_motion::1.1 kimodo_motion
