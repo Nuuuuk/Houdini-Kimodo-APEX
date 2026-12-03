@@ -97,6 +97,8 @@ Every key's pose stays drawn in the viewer in its marker's color. The body is di
 
 ![](media/before_after.webp)
 
+![](media/before_after_result.webp)
+
 The node has two inputs, Before and After, for your own animations. Wire an animated KineFX skeleton into either, press Import Inputs, and it sits on the timeline as a gray clip: Before first, After last, the Kimodo clips between them. Generate makes the clips start on Before's last frames and end on After's first.
 
 - any biped KineFX skeleton, not an APEX rig. inside the node it goes through Biped Setup Auto mapping and Biped Retarget onto SOMA. another Kimodo Motion node's output is taken as it is
