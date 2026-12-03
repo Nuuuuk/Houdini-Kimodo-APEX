@@ -1109,7 +1109,7 @@ class Canvas(panel_parts.FontSized):
 class Panel(QtWidgets.QWidget):
     def __init__(self, parm_editor_factory=None):
         super().__init__()
-        self.node = None
+        self._node = None
         self.refreshing = False
         self.hover_hint = ""
         self.doc_text, self.doc = None, None
@@ -1120,11 +1120,7 @@ class Panel(QtWidgets.QWidget):
         canvas.frame_requested.connect(lambda frame: self.with_node(motion_node.go_to_frame, frame))
         canvas.edit_requested.connect(self.edit_pose)
         canvas.copy_requested.connect(lambda frame: self.with_node(motion_node.copy_pose, frame))
-        canvas.paste_requested.connect(
-            lambda ctype, keep_root: self.with_node(
-                motion_node.paste_pose, ctype, motion_node.current_frame(self.node), keep_root
-            )
-        )
+        canvas.paste_requested.connect(self.paste_pose)
         self.status = panel_parts.StatusWidget()
         self.status.dismissed.connect(self.dismiss_error)
         self.buttons = QtWidgets.QWidget()
@@ -1207,6 +1203,20 @@ class Panel(QtWidgets.QWidget):
         if hou.isUIAvailable():
             self.playbar_callback = self.on_playbar
             hou.playbar.addEventCallback(self.playbar_callback)
+
+    @property
+    def node(self):
+        """the node the panel shows, None from the moment it's deleted"""
+        if self._node is not None:
+            try:
+                self._node.path()
+            except hou.ObjectWasDeleted:
+                self._node = None
+        return self._node
+
+    @node.setter
+    def node(self, node):
+        self._node = node
 
     def tick(self):
         """refresh between cooks, never inside one"""
@@ -1332,6 +1342,10 @@ class Panel(QtWidgets.QWidget):
                 motion_node.set_status(self.node, f"The rig is not ready: {e}. Try again.")
             self.refresh()
 
+    def paste_pose(self, ctype, keep_root):
+        if self.node is not None:
+            self.with_node(motion_node.paste_pose, ctype, motion_node.current_frame(self.node), keep_root)
+
     def edit_pose(self):
         if self.node is not None:
             motion_node.edit_pose(self.node)
@@ -1344,11 +1358,6 @@ class Panel(QtWidgets.QWidget):
 
     def refresh_timeline(self):
         node = self.node
-        try:
-            if node is not None:
-                node.path()
-        except hou.ObjectWasDeleted:
-            node = None
         self.timeline.setEnabled(node is not None)
         if node is None:
             self.status.show_hint("Select a Kimodo Motion node.")
