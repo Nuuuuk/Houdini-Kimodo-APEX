@@ -4,6 +4,8 @@
 
 Describe an action in natural language, pose constraints on APEX, and [NVIDIA Kimodo](https://github.com/nv-tlabs/kimodo) generates the motion through them, locally on your GPU. It all lives in one node. Out comes a KineFX skeleton with Mixamo joint names.
 
+![](media/baseball.webp)
+
 https://github.com/user-attachments/assets/691082c0-71c8-4e01-b300-6400d4d23555
 
 Assets from Mixamo.
