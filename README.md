@@ -4,7 +4,7 @@
 
 Describe an action in natural language, pose constraints on APEX, and [NVIDIA Kimodo](https://github.com/nv-tlabs/kimodo) generates the motion through them, locally on your GPU. It all lives in one node. Out comes a KineFX skeleton with Mixamo joint names.
 
-![](media/loop.webp)
+https://github.com/user-attachments/assets/691082c0-71c8-4e01-b300-6400d4d23555
 
 ## Requirements
 
@@ -36,6 +36,8 @@ The output always has the rest pose in `rest_transform`, and KineFX's `clipinfo`
 Biped Setup with the Mixamo preset straight on the output, then Biped Retarget onto Otto and APEX Animation from Skeleton (left), or onto Electra and Bone Deform (right).
 
 Typical loop: generate, tweak the key poses right on the generated motion, they turn into constraints on the timeline, generate again, repeat.
+
+![](media/loop.webp)
 
 ### Timeline
 
