@@ -20,7 +20,7 @@ def onNodePathChanged(node):
     if ui is not None:
         ui.set_node(node)
 ]]></script>
-    <showInParametersPane optype="Sop/kimodo_motion"/>
+    <showInParametersPane optype="Sop/Lei::kimodo_motion::1.1"/>
     <help><![CDATA[]]></help>
   </interface>
 </pythonPanelDocument>
